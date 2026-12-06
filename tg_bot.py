@@ -48,14 +48,48 @@ def _is_authorized(chat_id: int) -> bool:
 def _build_main_keyboard() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        types.InlineKeyboardButton("Generate Cookies", callback_data="act_generate"),
-        types.InlineKeyboardButton("Cek Cookies", callback_data="act_check"),
-        types.InlineKeyboardButton("Ambil Cookies (7x)", callback_data="act_run"),
-        types.InlineKeyboardButton("Status", callback_data="act_status"),
-        types.InlineKeyboardButton("Kirim cookies.txt", callback_data="act_cookies"),
+        types.InlineKeyboardButton("🔑 Generate Cookies", callback_data="act_generate"),
+        types.InlineKeyboardButton("🎯 Pilih Cookie", callback_data="act_pick_cookie"),
+        types.InlineKeyboardButton("🩺 Cek Cookies", callback_data="act_check"),
+        types.InlineKeyboardButton("📥 Ambil Cookies (7x)", callback_data="act_run"),
+        types.InlineKeyboardButton("📊 Status", callback_data="act_status"),
+        types.InlineKeyboardButton("📄 Kirim cookies.txt", callback_data="act_cookies"),
+        types.InlineKeyboardButton("📱 QR Login", callback_data="act_qr"),
+        types.InlineKeyboardButton("☁️ Push GitHub", callback_data="act_push"),
     )
     return kb
 
+
+def _build_generate_keyboard(cookie_id: int | None = None) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    if cookie_id is not None:
+        kb.add(
+            types.InlineKeyboardButton("🔄 Generate Ulang", callback_data=f"act_gen_id:{cookie_id}"),
+            types.InlineKeyboardButton("⏭️ Cookie Lain", callback_data="act_pick_cookie"),
+        )
+    else:
+        kb.add(
+            types.InlineKeyboardButton("🔄 Generate Lagi", callback_data="act_generate"),
+            types.InlineKeyboardButton("🎯 Pilih Cookie", callback_data="act_pick_cookie"),
+        )
+    kb.add(
+        types.InlineKeyboardButton("🩺 Cek Cookies", callback_data="act_check"),
+        types.InlineKeyboardButton("🏠 Menu Start", callback_data="act_menu"),
+    )
+    return kb
+
+
+def _build_reply_keyboard() -> types.ReplyKeyboardMarkup:
+    rk = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    rk.add(
+        types.KeyboardButton("🔑 Generate Cookies"),
+        types.KeyboardButton("🩺 Cek Cookies"),
+        types.KeyboardButton("📥 Ambil Cookies (7x)"),
+        types.KeyboardButton("📊 Status"),
+        types.KeyboardButton("📄 Kirim cookies.txt"),
+        types.KeyboardButton("🏠 Menu Start"),
+    )
+    return rk
 
 def notify_admin(text: str) -> None:
     bot = _get_bot()
@@ -168,14 +202,50 @@ def execute_health_check_job(source: str = "manual", notify_cb: Callable[[str], 
         _run_lock.release()
 
 
-def _send_generated_links(send_fn: Callable[[str], None]) -> None:
+def _send_generated_links(
+    bot: telebot.TeleBot | None,
+    chat_id: int,
+    cookie_id: int | None = None,
+) -> None:
+    if not bot:
+        return
     try:
-        send_fn("Mengecek cookie aktif & membuat Link Login 1-Klik...")
-        row, formatted_links = netflix_service.generate_login_links()
-        send_fn(f"Cookie ID #{row['id']} aktif.\n\n{formatted_links}")
+        bot.send_message(chat_id, "⏳ Mengecek cookie aktif & membuat Link Login 1-Klik...")
+        row, formatted_links = netflix_service.generate_login_links(cookie_id=cookie_id)
+        bot.send_message(
+            chat_id,
+            f"Cookie ID #{row['id']} aktif.\n\n{formatted_links}",
+            disable_web_page_preview=True,
+            reply_markup=_build_generate_keyboard(cookie_id=row["id"]),
+        )
     except Exception as exc:
-        send_fn(f"[GAGAL GENERATE] {exc}")
+        bot.send_message(
+            chat_id,
+            f"[GAGAL GENERATE] {exc}",
+            reply_markup=_build_main_keyboard(),
+        )
 
+
+def _send_cookie_picker(bot: telebot.TeleBot, chat_id: int) -> None:
+    rows = db.get_all_cookies(newest_first=True)
+    if not rows:
+        bot.send_message(chat_id, "Belum ada cookies di database.", reply_markup=_build_main_keyboard())
+        return
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    buttons = [
+        types.InlineKeyboardButton(
+            f"🍪 Cookie #{r['id']} ({r['fetched_date']})",
+            callback_data=f"act_gen_id:{r['id']}",
+        )
+        for r in rows[:14]
+    ]
+    kb.add(*buttons)
+    kb.add(types.InlineKeyboardButton("🏠 Menu Start", callback_data="act_menu"))
+    bot.send_message(
+        chat_id,
+        f"Pilih cookie dari database ({len(rows)} tersedia):",
+        reply_markup=kb,
+    )
 
 def _format_status_text() -> str:
     stats = db.get_daily_stats()
@@ -197,29 +267,42 @@ def start_telegram_bot_polling() -> None:
     if not bot:
         raise RuntimeError("TELEGRAM_BOT_TOKEN belum diset di .env")
 
-    @bot.message_handler(commands=["start", "help"])
+    try:
+        bot.set_my_commands(
+            [
+                types.BotCommand("start", "Buka menu utama & tombol interaktif"),
+                types.BotCommand("generate", "Generate Link Login 1-Klik (PC/HP/TV)"),
+                types.BotCommand("check", "Cek semua cookies & hapus yang mati"),
+                types.BotCommand("run", "Ambil cookies dari @skystoreautobot (maks 7x)"),
+                types.BotCommand("status", "Lihat kuota harian & total cookies"),
+                types.BotCommand("cookies", "Download file cookies.txt"),
+                types.BotCommand("qr", "Cek / ambil QR login Telegram Web"),
+            ]
+        )
+    except Exception as exc:
+        print(f"[TG BOT] set_my_commands warning: {exc}")
+
+    def _send_start_menu(chat_id: int, reply_to_msg=None) -> None:
+        stats = db.get_daily_stats()
+        text = (
+            "🤖 SkyStore Netflix Cookie Bot aktif.\n\n"
+            f"Admin Chat ID: {chat_id}\n"
+            f"Kuota Hari Ini ({stats['date']}): {stats['success_count']}/{stats['max_limit']}\n"
+            f"Total Cookies DB: {stats['total_cookies']}\n\n"
+            "Silakan pilih menu lewat tombol di bawah:"
+        )
+        if reply_to_msg is not None:
+            bot.reply_to(reply_to_msg, text, reply_markup=_build_reply_keyboard())
+        else:
+            bot.send_message(chat_id, text, reply_markup=_build_reply_keyboard())
+        bot.send_message(chat_id, "📌 Menu Aksi Cepat:", reply_markup=_build_main_keyboard())
+
+    @bot.message_handler(commands=["start", "help", "menu"])
     def cmd_start(message):
         if not _is_authorized(message.chat.id):
             bot.reply_to(message, "Unauthorized.")
             return
-        stats = db.get_daily_stats()
-        bot.reply_to(
-            message,
-            "SkyStore Netflix Cookie Bot aktif.\n\n"
-            f"Admin Chat ID: {message.chat.id}\n"
-            f"Kuota Hari Ini ({stats['date']}): {stats['success_count']}/{stats['max_limit']}\n"
-            f"Total Cookies DB: {stats['total_cookies']}\n\n"
-            "Commands:\n"
-            "/generate - Generate Link Login 1-Klik (PC / HP / TV)\n"
-            "/check - Cek semua cookies & hapus yang mati\n"
-            "/run - Jalankan ambil cookies sekarang (maks 7x/hari)\n"
-            "/status - Cek kuota & total cookies\n"
-            "/cookies - Kirim file cookies.txt\n"
-            "/qr - Screenshot QR login Telegram Web\n"
-            "/push - Push source ke GitHub\n"
-            "/reset_quota - Reset hitungan kuota hari ini",
-            reply_markup=_build_main_keyboard(),
-        )
+        _send_start_menu(message.chat.id, reply_to_msg=message)
 
     @bot.message_handler(commands=["status"])
     def cmd_status(message):
@@ -233,10 +316,9 @@ def start_telegram_bot_polling() -> None:
             return
         threading.Thread(
             target=_send_generated_links,
-            args=(lambda txt: bot.send_message(message.chat.id, txt, disable_web_page_preview=True),),
+            args=(bot, message.chat.id),
             daemon=True,
         ).start()
-
     @bot.message_handler(commands=["check"])
     def cmd_check(message):
         if not _is_authorized(message.chat.id):
@@ -306,9 +388,23 @@ def start_telegram_bot_polling() -> None:
         if call.data == "act_generate":
             threading.Thread(
                 target=_send_generated_links,
-                args=(lambda txt: bot.send_message(chat_id, txt, disable_web_page_preview=True),),
+                args=(bot, chat_id),
                 daemon=True,
             ).start()
+        elif call.data.startswith("act_gen_id:"):
+            try:
+                cid = int(call.data.split(":", 1)[1])
+            except ValueError:
+                cid = None
+            threading.Thread(
+                target=_send_generated_links,
+                args=(bot, chat_id, cid),
+                daemon=True,
+            ).start()
+        elif call.data == "act_pick_cookie":
+            _send_cookie_picker(bot, chat_id)
+        elif call.data == "act_menu":
+            _send_start_menu(chat_id)
         elif call.data == "act_check":
             threading.Thread(
                 target=execute_health_check_job,
@@ -330,17 +426,49 @@ def start_telegram_bot_polling() -> None:
                 return
             with db.COOKIES_TXT_PATH.open("rb") as f:
                 bot.send_document(chat_id, f, caption=f"Total cookies: {count}")
+        elif call.data == "act_qr":
+            bot.send_message(chat_id, "Mengecek status login Telegram Web...")
+            qr_path = scraper.capture_login_qr()
+            if qr_path is None:
+                bot.send_message(chat_id, "Telegram Web sudah login (session aktif).", reply_markup=_build_main_keyboard())
+                return
+            with qr_path.open("rb") as f:
+                bot.send_photo(chat_id, f, caption="QR Telegram Web.")
+        elif call.data == "act_push":
+            ok, msg = git_sync.push_to_github()
+            bot.send_message(chat_id, f"GitHub push {'berhasil' if ok else 'gagal'}: {msg}")
 
-    @bot.message_handler(func=lambda m: bool(m.text and "generate" in m.text.lower()))
-    def text_generate(message):
+    @bot.message_handler(func=lambda m: bool(m.text))
+    def handle_text_buttons(message):
         if not _is_authorized(message.chat.id):
             return
-        threading.Thread(
-            target=_send_generated_links,
-            args=(lambda txt: bot.send_message(message.chat.id, txt, disable_web_page_preview=True),),
-            daemon=True,
-        ).start()
-
+        txt = message.text.strip().lower()
+        if "generate" in txt:
+            threading.Thread(target=_send_generated_links, args=(bot, message.chat.id), daemon=True).start()
+        elif "cek cookies" in txt:
+            threading.Thread(
+                target=execute_health_check_job,
+                kwargs={"source": "telegram reply button", "notify_cb": lambda t: bot.send_message(message.chat.id, t)},
+                daemon=True,
+            ).start()
+        elif "ambil cookies" in txt:
+            bot.reply_to(message, "Memulai ekstraksi di background...")
+            threading.Thread(
+                target=execute_extraction_job,
+                kwargs={"source": "telegram reply button", "notify_cb": lambda t: bot.send_message(message.chat.id, t)},
+                daemon=True,
+            ).start()
+        elif "status" in txt:
+            bot.send_message(message.chat.id, _format_status_text(), reply_markup=_build_main_keyboard())
+        elif "cookies.txt" in txt:
+            count = db.sync_cookies_txt()
+            if not db.COOKIES_TXT_PATH.exists() or count == 0:
+                bot.send_message(message.chat.id, "Belum ada cookies tersimpan.")
+                return
+            with db.COOKIES_TXT_PATH.open("rb") as f:
+                bot.send_document(message.chat.id, f, caption=f"Total cookies: {count}")
+        elif "menu" in txt:
+            _send_start_menu(message.chat.id, reply_to_msg=message)
     print("[TG BOT] Polling aktif (@gudangseller_bot)...")
     while True:
         try:
