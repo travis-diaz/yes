@@ -230,10 +230,10 @@ def _hydrate_storage_state(page: Page) -> None:
     HYDRATED_FLAG.write_text("1", encoding="utf-8")
     page.goto("about:blank")
 
-
 def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -> None:
     _hydrate_storage_state(page)
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+    # Wait up to 30s for either chat ready or login screen
     state = _wait_until(
         lambda: "chat" if _is_chat_ready(page) else ("login" if _is_login_screen(page) else None),
         timeout=30.0,
@@ -297,6 +297,7 @@ def capture_login_qr() -> Path | None:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             _hydrate_storage_state(page)
             page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            _wait_until(lambda: _is_login_screen(page) or _is_chat_ready(page), timeout=25.0, interval=0.7)
             if _is_chat_ready(page):
                 return None
             time.sleep(1.5)
