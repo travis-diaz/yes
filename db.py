@@ -38,10 +38,17 @@ def init_db() -> None:
                 raw_message TEXT,
                 fetched_at TEXT NOT NULL,
                 fetched_date TEXT NOT NULL,
-                attempt_num INTEGER NOT NULL DEFAULT 1
+                attempt_num INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'active',
+                last_checked_at TEXT
             )
             """
         )
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(cookies)").fetchall()}
+        if "status" not in cols:
+            conn.execute("ALTER TABLE cookies ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+        if "last_checked_at" not in cols:
+            conn.execute("ALTER TABLE cookies ADD COLUMN last_checked_at TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS daily_runs (
@@ -174,34 +181,47 @@ def import_existing_cookies_txt(cookies_path: Path = COOKIES_TXT_PATH) -> int:
 
 def sync_cookies_txt(cookies_path: Path = COOKIES_TXT_PATH) -> int:
     init_db()
-    ordered: list[str] = []
-    seen: set[str] = set()
-
-    if cookies_path.exists():
-        existing = parse_netflix_cookies(cookies_path.read_text(encoding="utf-8", errors="ignore"))
-        for c in existing:
-            if c not in seen:
-                seen.add(c)
-                ordered.append(c)
-
     with get_conn() as conn:
         rows = conn.execute("SELECT netflix_id FROM cookies ORDER BY id ASC").fetchall()
-        for r in rows:
-            c = r["netflix_id"]
-            if c not in seen:
-                seen.add(c)
-                ordered.append(c)
-
+    ordered = [r["netflix_id"] for r in rows]
     formatted = "\n\n".join(ordered) + ("\n" if ordered else "")
     cookies_path.write_text(formatted, encoding="utf-8")
     return len(ordered)
+
+
+def get_all_cookies(newest_first: bool = False) -> list[dict]:
+    init_db()
+    order = "DESC" if newest_first else "ASC"
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, netflix_id, fetched_at, fetched_date, attempt_num, status, last_checked_at FROM cookies ORDER BY id {order}"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_cookie_alive(cookie_id: int) -> None:
+    init_db()
+    ts = now_local().isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE cookies SET status = 'active', last_checked_at = ? WHERE id = ?",
+            (ts, cookie_id),
+        )
+        conn.commit()
+
+
+def delete_cookie(cookie_id: int) -> None:
+    init_db()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM cookies WHERE id = ?", (cookie_id,))
+        conn.commit()
 
 
 def get_latest_cookies(limit: int = 7) -> list[dict]:
     init_db()
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, netflix_id, fetched_at, fetched_date, attempt_num FROM cookies ORDER BY id DESC LIMIT ?",
+            "SELECT id, netflix_id, fetched_at, fetched_date, attempt_num, status, last_checked_at FROM cookies ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
     return [dict(r) for r in rows]

@@ -11,6 +11,7 @@ load_dotenv()
 
 import db
 import git_sync
+import netflix_service
 import scraper
 import tg_bot
 
@@ -28,19 +29,30 @@ def run_self_tests() -> None:
     assert parsed[0].startswith("NetflixId=ct%3D"), f"Unexpected prefix: {parsed[0]}"
     assert "%26pg%3DABCD" in parsed[0], f"Truncated cookie: {parsed[0]}"
 
-    # Test formatting on temp file
-    tmp = Path("_test_cookies_tmp.txt")
-    try:
-        tmp.write_text("NetflixId=ct%3DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.\n", encoding="utf-8")
-        c1 = db.parse_netflix_cookies(tmp.read_text(encoding="utf-8"))
-        assert len(c1) == 1
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+    # Test DB insert + delete lifecycle without touching real cookies
+    dummy = "NetflixId=ct%3DDUMMY_TEST_COOKIE_999999999999999999999999.%26ch%3DTEST."
+    inserted, _ = db.save_cookie(dummy, "[self_test]", 0)
+    assert inserted, "Failed to insert dummy test cookie"
+    rows = [r for r in db.get_all_cookies() if r["netflix_id"] == dummy]
+    assert len(rows) == 1, "Dummy cookie not found in DB"
+    db.delete_cookie(rows[0]["id"])
+    rows_after = [r for r in db.get_all_cookies() if r["netflix_id"] == dummy]
+    assert len(rows_after) == 0, "Dummy cookie not deleted from DB"
+
+    # Test 1-click link formatter
+    links_msg = netflix_service.format_1click_links("TEST_NFTOKEN_123")
+    assert "https://netflix.com/?nftoken=TEST_NFTOKEN_123" in links_msg
+    assert "https://www.netflix.com/unsupported?nftoken=TEST_NFTOKEN_123" in links_msg
+    assert "https://www.netflix.com/tv9?nftoken=TEST_NFTOKEN_123" in links_msg
 
     total_txt = db.sync_cookies_txt()
     stats = db.get_daily_stats()
     print(f"[TEST OK] imported={imported}, total_txt={total_txt}, stats={stats}")
+
+
+def _parse_hhmm(val: str) -> tuple[int, int]:
+    h, m = val.strip().split(":")
+    return int(h), int(m)
 
 
 def start_daemon() -> None:
@@ -48,20 +60,29 @@ def start_daemon() -> None:
     db.import_existing_cookies_txt()
 
     tz = os.getenv("TIMEZONE", "Asia/Jakarta")
-    run_time = os.getenv("DAILY_RUN_TIME", "09:00").strip()
-    hour_str, minute_str = run_time.split(":")
-    hour, minute = int(hour_str), int(minute_str)
+    check_h, check_m = _parse_hhmm(os.getenv("DAILY_CHECK_TIME", "08:30"))
+    run_h, run_m = _parse_hhmm(os.getenv("DAILY_RUN_TIME", "09:00"))
 
     scheduler = BackgroundScheduler(timezone=tz)
     scheduler.add_job(
+        tg_bot.execute_health_check_job,
+        trigger=CronTrigger(hour=check_h, minute=check_m, timezone=tz),
+        kwargs={"source": "daily_check_cron"},
+        id="daily_netflix_check",
+        replace_existing=True,
+    )
+    scheduler.add_job(
         tg_bot.execute_extraction_job,
-        trigger=CronTrigger(hour=hour, minute=minute, timezone=tz),
+        trigger=CronTrigger(hour=run_h, minute=run_m, timezone=tz),
         kwargs={"source": "daily_cron"},
         id="daily_netflix_cookies",
         replace_existing=True,
     )
     scheduler.start()
-    print(f"[SCHEDULER] Aktif setiap hari pukul {hour:02d}:{minute:02d} ({tz}), kuota maks {os.getenv('MAX_DAILY_LIMIT', '7')}x/hari.")
+    print(
+        f"[SCHEDULER] Cek cookies harian {check_h:02d}:{check_m:02d} ({tz}) | "
+        f"Ambil cookies harian {run_h:02d}:{run_m:02d} ({tz}), maks {os.getenv('MAX_DAILY_LIMIT', '7')}x/hari."
+    )
 
     try:
         tg_bot.start_telegram_bot_polling()
@@ -74,8 +95,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SkyStore Netflix Cookie Bot")
     parser.add_argument("--login", action="store_true", help="Buka browser visible untuk login Telegram Web pertama kali")
     parser.add_argument("--run-now", action="store_true", help="Jalankan pengambilan cookies sekarang (maks 7x/hari)")
+    parser.add_argument("--check", action="store_true", help="Cek seluruh cookies di DB dan hapus yang mati")
+    parser.add_argument("--generate", action="store_true", help="Generate Link Login 1-Klik dari cookie aktif di DB")
     parser.add_argument("--push", action="store_true", help="Push source code ke GitHub")
-    parser.add_argument("--test", action="store_true", help="Jalankan self-check DB & parser")
+    parser.add_argument("--test", action="store_true", help="Jalankan self-check DB, parser, & formatter")
     args = parser.parse_args()
 
     if args.test:
@@ -85,6 +108,16 @@ def main() -> None:
     if args.login:
         msg = scraper.run_login_session()
         print(msg)
+        return
+
+    if args.check:
+        res = tg_bot.execute_health_check_job(source="cli --check", notify_cb=print)
+        print("Result:", res)
+        return
+
+    if args.generate:
+        row, links = netflix_service.generate_login_links()
+        print(f"Cookie ID #{row['id']} aktif.\n\n{links}")
         return
 
     if args.push:

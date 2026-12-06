@@ -4,9 +4,11 @@ from pathlib import Path
 from typing import Callable
 
 import telebot
+from telebot import types
 
 import db
 import git_sync
+import netflix_service
 import scraper
 
 _run_lock = threading.Lock()
@@ -43,6 +45,18 @@ def _is_authorized(chat_id: int) -> bool:
     return chat_id == admin_id
 
 
+def _build_main_keyboard() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Generate Cookies", callback_data="act_generate"),
+        types.InlineKeyboardButton("Cek Cookies", callback_data="act_check"),
+        types.InlineKeyboardButton("Ambil Cookies (7x)", callback_data="act_run"),
+        types.InlineKeyboardButton("Status", callback_data="act_status"),
+        types.InlineKeyboardButton("Kirim cookies.txt", callback_data="act_cookies"),
+    )
+    return kb
+
+
 def notify_admin(text: str) -> None:
     bot = _get_bot()
     chat_id = _get_admin_chat_id()
@@ -68,7 +82,7 @@ def send_admin_document(file_path: Path, caption: str = "") -> None:
 
 def execute_extraction_job(source: str = "manual", notify_cb: Callable[[str], None] | None = None) -> dict | None:
     if not _run_lock.acquire(blocking=False):
-        msg = "Proses ekstraksi sedang berjalan. Tunggu selesai dulu."
+        msg = "Proses lain sedang berjalan. Tunggu selesai dulu."
         if notify_cb:
             notify_cb(msg)
         return None
@@ -113,6 +127,71 @@ def execute_extraction_job(source: str = "manual", notify_cb: Callable[[str], No
         _run_lock.release()
 
 
+def execute_health_check_job(source: str = "manual", notify_cb: Callable[[str], None] | None = None) -> dict | None:
+    if not _run_lock.acquire(blocking=False):
+        msg = "Proses lain sedang berjalan. Tunggu selesai dulu."
+        if notify_cb:
+            notify_cb(msg)
+        return None
+
+    log_fn = notify_cb or notify_admin
+    try:
+        log_fn(f"[CHECK] Memulai pengecekan cookies di database ({source})...")
+        res = netflix_service.check_all_db_cookies()
+
+        git_note = ""
+        if (
+            res["deleted"] > 0
+            and os.getenv("AUTO_GIT_PUSH", "true").lower() == "true"
+            and os.getenv("SYNC_COOKIES_TO_GIT", "false").lower() == "true"
+        ):
+            ok, gmsg = git_sync.push_to_github(
+                commit_message=f"Prune dead cookies: -{res['deleted']} (sisa {res['remaining']})",
+                include_cookies=True,
+            )
+            git_note = f"\nGitHub sync: {'OK' if ok else 'GAGAL'} ({gmsg})"
+
+        summary = (
+            f"[HASIL CEK COOKIES]\n"
+            f"Dicek: {res['checked']}\n"
+            f"Aktif: {res['alive']}\n"
+            f"Mati & dihapus dari DB: {res['deleted']}\n"
+            f"Error jaringan (skip): {res['errors']}\n"
+            f"Sisa di DB & cookies.txt: {res['remaining']}{git_note}"
+        )
+        log_fn(summary)
+        return res
+    except Exception as exc:
+        log_fn(f"[ERROR CHECK] {exc}")
+        return None
+    finally:
+        _run_lock.release()
+
+
+def _send_generated_links(send_fn: Callable[[str], None]) -> None:
+    try:
+        send_fn("Mengecek cookie aktif & membuat Link Login 1-Klik...")
+        row, formatted_links = netflix_service.generate_login_links()
+        send_fn(f"Cookie ID #{row['id']} aktif.\n\n{formatted_links}")
+    except Exception as exc:
+        send_fn(f"[GAGAL GENERATE] {exc}")
+
+
+def _format_status_text() -> str:
+    stats = db.get_daily_stats()
+    check_sched = f"{os.getenv('DAILY_CHECK_TIME', '08:30')} ({os.getenv('TIMEZONE', 'Asia/Jakarta')})"
+    run_sched = f"{os.getenv('DAILY_RUN_TIME', '09:00')} ({os.getenv('TIMEZONE', 'Asia/Jakarta')})"
+    return (
+        f"Tanggal: {stats['date']}\n"
+        f"Sukses ambil hari ini: {stats['success_count']}/{stats['max_limit']} (sisa {stats['remaining']})\n"
+        f"Total attempt hari ini: {stats['attempt_count']}\n"
+        f"Status terakhir: {stats['last_status']}\n"
+        f"Total cookies aktif di DB: {stats['total_cookies']}\n"
+        f"Jadwal cek harian: {check_sched}\n"
+        f"Jadwal ambil harian: {run_sched}"
+    )
+
+
 def start_telegram_bot_polling() -> None:
     bot = _get_bot()
     if not bot:
@@ -131,41 +210,53 @@ def start_telegram_bot_polling() -> None:
             f"Kuota Hari Ini ({stats['date']}): {stats['success_count']}/{stats['max_limit']}\n"
             f"Total Cookies DB: {stats['total_cookies']}\n\n"
             "Commands:\n"
+            "/generate - Generate Link Login 1-Klik (PC / HP / TV)\n"
+            "/check - Cek semua cookies & hapus yang mati\n"
+            "/run - Jalankan ambil cookies sekarang (maks 7x/hari)\n"
             "/status - Cek kuota & total cookies\n"
-            "/run - Jalankan ambil cookies sekarang\n"
             "/cookies - Kirim file cookies.txt\n"
-            "/qr - Ambil screenshot QR login Telegram Web\n"
+            "/qr - Screenshot QR login Telegram Web\n"
             "/push - Push source ke GitHub\n"
             "/reset_quota - Reset hitungan kuota hari ini",
+            reply_markup=_build_main_keyboard(),
         )
 
     @bot.message_handler(commands=["status"])
     def cmd_status(message):
         if not _is_authorized(message.chat.id):
             return
-        stats = db.get_daily_stats()
-        sched = f"{os.getenv('DAILY_RUN_TIME', '09:00')} ({os.getenv('TIMEZONE', 'Asia/Jakarta')})"
-        bot.reply_to(
-            message,
-            f"Tanggal: {stats['date']}\n"
-            f"Sukses hari ini: {stats['success_count']}/{stats['max_limit']} (sisa {stats['remaining']})\n"
-            f"Total attempt hari ini: {stats['attempt_count']}\n"
-            f"Status terakhir: {stats['last_status']}\n"
-            f"Total cookies di DB: {stats['total_cookies']}\n"
-            f"Jadwal harian: {sched}",
-        )
+        bot.reply_to(message, _format_status_text(), reply_markup=_build_main_keyboard())
+
+    @bot.message_handler(commands=["generate", "gen"])
+    def cmd_generate(message):
+        if not _is_authorized(message.chat.id):
+            return
+        threading.Thread(
+            target=_send_generated_links,
+            args=(lambda txt: bot.send_message(message.chat.id, txt, disable_web_page_preview=True),),
+            daemon=True,
+        ).start()
+
+    @bot.message_handler(commands=["check"])
+    def cmd_check(message):
+        if not _is_authorized(message.chat.id):
+            return
+        threading.Thread(
+            target=execute_health_check_job,
+            kwargs={"source": "telegram /check", "notify_cb": lambda txt: bot.send_message(message.chat.id, txt)},
+            daemon=True,
+        ).start()
 
     @bot.message_handler(commands=["run"])
     def cmd_run(message):
         if not _is_authorized(message.chat.id):
             return
         bot.reply_to(message, "Memulai ekstraksi di background...")
-        t = threading.Thread(
+        threading.Thread(
             target=execute_extraction_job,
             kwargs={"source": "telegram /run", "notify_cb": lambda txt: bot.send_message(message.chat.id, txt)},
             daemon=True,
-        )
-        t.start()
+        ).start()
 
     @bot.message_handler(commands=["cookies"])
     def cmd_cookies(message):
@@ -203,6 +294,52 @@ def start_telegram_bot_polling() -> None:
             return
         db.reset_daily_quota()
         bot.reply_to(message, "Kuota harian di database lokal sudah di-reset ke 0/7.")
+
+    @bot.callback_query_handler(func=lambda call: True)
+    def handle_callbacks(call):
+        chat_id = call.message.chat.id
+        if not _is_authorized(chat_id):
+            bot.answer_callback_query(call.id, "Unauthorized")
+            return
+        bot.answer_callback_query(call.id)
+
+        if call.data == "act_generate":
+            threading.Thread(
+                target=_send_generated_links,
+                args=(lambda txt: bot.send_message(chat_id, txt, disable_web_page_preview=True),),
+                daemon=True,
+            ).start()
+        elif call.data == "act_check":
+            threading.Thread(
+                target=execute_health_check_job,
+                kwargs={"source": "telegram button", "notify_cb": lambda txt: bot.send_message(chat_id, txt)},
+                daemon=True,
+            ).start()
+        elif call.data == "act_run":
+            threading.Thread(
+                target=execute_extraction_job,
+                kwargs={"source": "telegram button", "notify_cb": lambda txt: bot.send_message(chat_id, txt)},
+                daemon=True,
+            ).start()
+        elif call.data == "act_status":
+            bot.send_message(chat_id, _format_status_text(), reply_markup=_build_main_keyboard())
+        elif call.data == "act_cookies":
+            count = db.sync_cookies_txt()
+            if not db.COOKIES_TXT_PATH.exists() or count == 0:
+                bot.send_message(chat_id, "Belum ada cookies tersimpan.")
+                return
+            with db.COOKIES_TXT_PATH.open("rb") as f:
+                bot.send_document(chat_id, f, caption=f"Total cookies: {count}")
+
+    @bot.message_handler(func=lambda m: bool(m.text and "generate" in m.text.lower()))
+    def text_generate(message):
+        if not _is_authorized(message.chat.id):
+            return
+        threading.Thread(
+            target=_send_generated_links,
+            args=(lambda txt: bot.send_message(message.chat.id, txt, disable_web_page_preview=True),),
+            daemon=True,
+        ).start()
 
     print("[TG BOT] Polling aktif (@gudangseller_bot)...")
     bot.infinity_polling(timeout=30, long_polling_timeout=30)

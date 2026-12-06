@@ -48,6 +48,7 @@ def push_to_github(commit_message: str | None = None, include_cookies: bool | No
             "requirements.txt",
             "db.py",
             "git_sync.py",
+            "netflix_service.py",
             "scraper.py",
             "tg_bot.py",
             "main.py",
