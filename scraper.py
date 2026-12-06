@@ -1,10 +1,12 @@
 import base64
 import io
+import json
 import os
 import random
 import re
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Callable
 
@@ -13,39 +15,63 @@ from playwright.sync_api import Page, sync_playwright
 import db
 
 SESSION_DIR = Path(os.getenv("TG_SESSION_DIR", "tg_session"))
+STORAGE_STATE_FILE = SESSION_DIR / "storage_state.json"
+HYDRATED_FLAG = SESSION_DIR / ".hydrated"
 QR_SCREENSHOT_PATH = Path("qr_login.png")
 
 
 def ensure_session_dir() -> None:
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
-    if any(SESSION_DIR.iterdir()):
+    if any(p for p in SESSION_DIR.iterdir() if p.name not in ("storage_state.json", ".hydrated")):
+        return
+    if STORAGE_STATE_FILE.exists():
         return
     b64_data = os.getenv("TG_SESSION_B64", "").strip()
     if not b64_data:
         return
     raw = base64.b64decode(b64_data)
-    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        zf.extractall(SESSION_DIR)
+    if raw[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            zf.extractall(SESSION_DIR)
+    else:
+        try:
+            json_bytes = zlib.decompress(raw)
+        except zlib.error:
+            json_bytes = raw
+        STORAGE_STATE_FILE.write_bytes(json_bytes)
 
 
 def export_session_b64(out_path: Path = Path("tg_session_b64.txt")) -> Path:
     if not SESSION_DIR.exists() or not any(SESSION_DIR.iterdir()):
         raise RuntimeError("tg_session/ masih kosong. Jalankan `python main.py --login` dulu.")
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in SESSION_DIR.rglob("*"):
-            if f.is_file():
-                rel = f.relative_to(SESSION_DIR)
-                # Skip volatile browser lock/cache files
-                if any(part in ("Cache", "Code Cache", "GPUCache", "GrShaderCache") for part in rel.parts):
-                    continue
-                if f.name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
-                    continue
-                zf.write(f, rel)
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=str(SESSION_DIR),
+            headless=True,
+            viewport={"width": 1280, "height": 900},
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto("https://web.telegram.org/k/", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2000)
+            state = ctx.storage_state(indexed_db=False)
+        finally:
+            ctx.close()
+    for orig in state.get("origins") or []:
+        for item in orig.get("localStorage") or []:
+            if item.get("name", "").startswith("account"):
+                try:
+                    acc = json.loads(item["value"])
+                    if isinstance(acc, dict) and "avatarUri" in acc:
+                        acc["avatarUri"] = ""
+                        item["value"] = json.dumps(acc, separators=(",", ":"))
+                except Exception:
+                    pass
+    compressed = zlib.compress(json.dumps(state, separators=(",", ":")).encode("utf-8"), level=9)
+    encoded = base64.b64encode(compressed).decode("ascii")
     out_path.write_text(encoded, encoding="utf-8")
     return out_path
-
 
 DEFAULT_TARGET_URL = "https://web.telegram.org/k/#@skystoreautobot"
 LIMIT_KEYWORDS = (
@@ -179,9 +205,34 @@ def _wait_until(predicate: Callable[[], object], timeout: float = 20.0, interval
     return None
 
 
-def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -> None:
-    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+def _hydrate_storage_state(page: Page) -> None:
+    if not STORAGE_STATE_FILE.exists() or HYDRATED_FLAG.exists():
+        return
+    state = json.loads(STORAGE_STATE_FILE.read_text(encoding="utf-8"))
+    cookies = state.get("cookies") or []
+    if cookies:
+        try:
+            page.context.add_cookies(cookies)
+        except Exception:
+            pass
+    page.goto("https://web.telegram.org/k/", wait_until="domcontentloaded", timeout=60000)
+    for orig in state.get("origins") or []:
+        if "telegram.org" in orig.get("origin", ""):
+            items = orig.get("localStorage") or []
+            page.evaluate(
+                """(entries) => {
+                    for (const item of entries) {
+                        localStorage.setItem(item.name, item.value);
+                    }
+                }""",
+                items,
+            )
+    HYDRATED_FLAG.write_text("1", encoding="utf-8")
 
+
+def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -> None:
+    _hydrate_storage_state(page)
+    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
     # Wait up to 30s for either chat ready or login screen
     state = _wait_until(
         lambda: "chat" if _is_chat_ready(page) else ("login" if _is_login_screen(page) else None),
