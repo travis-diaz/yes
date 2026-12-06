@@ -70,6 +70,10 @@ def push_to_github(commit_message: str | None = None, include_cookies: bool | No
 
     status = _run_git(["status", "--porcelain"])
     if status.stdout.strip():
+        if not _run_git(["config", "user.name"]).stdout.strip():
+            _run_git(["config", "user.name", "netflix-cookie-bot"])
+        if not _run_git(["config", "user.email"]).stdout.strip():
+            _run_git(["config", "user.email", "bot@users.noreply.github.com"])
         msg = commit_message or f"Update bot & cookies ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})"
         commit_res = _run_git(["commit", "-m", msg])
         if commit_res.returncode != 0:

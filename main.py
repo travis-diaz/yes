@@ -1,6 +1,8 @@
 import argparse
 import os
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -55,10 +57,32 @@ def _parse_hhmm(val: str) -> tuple[int, int]:
     return int(h), int(m)
 
 
+def _start_health_server() -> None:
+    port_str = os.getenv("PORT", "").strip()
+    if not port_str:
+        return
+    port = int(port_str)
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok","service":"netflix-cookie-bot"}')
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("0.0.0.0", port), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"[HEALTH] HTTP server aktif di 0.0.0.0:{port}")
+
+
 def start_daemon() -> None:
     db.init_db()
     scraper.ensure_session_dir()
     db.import_existing_cookies_txt()
+    _start_health_server()
     tz = os.getenv("TIMEZONE", "Asia/Jakarta")
     check_h, check_m = _parse_hhmm(os.getenv("DAILY_CHECK_TIME", "08:30"))
     run_h, run_m = _parse_hhmm(os.getenv("DAILY_RUN_TIME", "09:00"))
