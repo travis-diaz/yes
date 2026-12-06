@@ -52,6 +52,9 @@ def push_to_github(commit_message: str | None = None, include_cookies: bool | No
             "scraper.py",
             "tg_bot.py",
             "main.py",
+            "Dockerfile",
+            "Procfile",
+            ".github/workflows/daily_cookies.yml",
         ]
         if Path(f).exists()
     ]

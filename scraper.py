@@ -1,7 +1,10 @@
+import base64
+import io
 import os
 import random
 import re
 import time
+import zipfile
 from pathlib import Path
 from typing import Callable
 
@@ -11,8 +14,40 @@ import db
 
 SESSION_DIR = Path(os.getenv("TG_SESSION_DIR", "tg_session"))
 QR_SCREENSHOT_PATH = Path("qr_login.png")
-DEFAULT_TARGET_URL = "https://web.telegram.org/k/#@skystoreautobot"
 
+
+def ensure_session_dir() -> None:
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    if any(SESSION_DIR.iterdir()):
+        return
+    b64_data = os.getenv("TG_SESSION_B64", "").strip()
+    if not b64_data:
+        return
+    raw = base64.b64decode(b64_data)
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        zf.extractall(SESSION_DIR)
+
+
+def export_session_b64(out_path: Path = Path("tg_session_b64.txt")) -> Path:
+    if not SESSION_DIR.exists() or not any(SESSION_DIR.iterdir()):
+        raise RuntimeError("tg_session/ masih kosong. Jalankan `python main.py --login` dulu.")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in SESSION_DIR.rglob("*"):
+            if f.is_file():
+                rel = f.relative_to(SESSION_DIR)
+                # Skip volatile browser lock/cache files
+                if any(part in ("Cache", "Code Cache", "GPUCache", "GrShaderCache") for part in rel.parts):
+                    continue
+                if f.name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+                    continue
+                zf.write(f, rel)
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    out_path.write_text(encoded, encoding="utf-8")
+    return out_path
+
+
+DEFAULT_TARGET_URL = "https://web.telegram.org/k/#@skystoreautobot"
 LIMIT_KEYWORDS = (
     "batas harian",
     "limit harian",
@@ -179,7 +214,7 @@ def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -
 
 
 def run_login_session() -> str:
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_session_dir()
     target_url = os.getenv("TARGET_URL", DEFAULT_TARGET_URL)
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
@@ -198,7 +233,7 @@ def run_login_session() -> str:
 
 
 def capture_login_qr() -> Path | None:
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_session_dir()
     target_url = os.getenv("TARGET_URL", DEFAULT_TARGET_URL)
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
@@ -339,7 +374,7 @@ def run_daily_extraction(
     if headless is None:
         headless = os.getenv("HEADLESS", "true").lower() == "true"
     target_url = os.getenv("TARGET_URL", DEFAULT_TARGET_URL)
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_session_dir()
 
     fetched_this_run = 0
     errors: list[str] = []

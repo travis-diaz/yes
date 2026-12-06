@@ -9,3 +9,4 @@ logs/
 *.log
 attempts.json
 qr_login.png
+tg_session_b64.txt

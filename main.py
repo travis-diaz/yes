@@ -57,8 +57,8 @@ def _parse_hhmm(val: str) -> tuple[int, int]:
 
 def start_daemon() -> None:
     db.init_db()
+    scraper.ensure_session_dir()
     db.import_existing_cookies_txt()
-
     tz = os.getenv("TIMEZONE", "Asia/Jakarta")
     check_h, check_m = _parse_hhmm(os.getenv("DAILY_CHECK_TIME", "08:30"))
     run_h, run_m = _parse_hhmm(os.getenv("DAILY_RUN_TIME", "09:00"))
@@ -98,6 +98,7 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="Cek seluruh cookies di DB dan hapus yang mati")
     parser.add_argument("--generate", action="store_true", help="Generate Link Login 1-Klik dari cookie aktif di DB")
     parser.add_argument("--push", action="store_true", help="Push source code ke GitHub")
+    parser.add_argument("--export-session", action="store_true", help="Export tg_session/ ke base64 untuk cloud/GitHub Secrets")
     parser.add_argument("--test", action="store_true", help="Jalankan self-check DB, parser, & formatter")
     args = parser.parse_args()
 
@@ -109,6 +110,11 @@ def main() -> None:
         msg = scraper.run_login_session()
         print(msg)
         return
+    if args.export_session:
+        out = scraper.export_session_b64()
+        print(f"Session exported ke {out} ({out.stat().st_size} bytes).")
+        return
+
 
     if args.check:
         res = tg_bot.execute_health_check_job(source="cli --check", notify_cb=print)
