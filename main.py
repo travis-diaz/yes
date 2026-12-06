@@ -136,9 +136,19 @@ def main() -> None:
         return
     if args.export_session:
         out = scraper.export_session_b64()
-        print(f"Session exported ke {out} ({out.stat().st_size} bytes).")
+        b64_val = out.read_text(encoding="utf-8").strip()
+        render_env_path = Path("render_env.txt")
+        if render_env_path.exists():
+            lines = render_env_path.read_text(encoding="utf-8").splitlines()
+            updated = [
+                f"TG_SESSION_B64={b64_val}" if line.startswith("TG_SESSION_B64=") else line
+                for line in lines
+            ]
+            render_env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+            print(f"Session exported ke {out} ({out.stat().st_size} bytes) & TG_SESSION_B64 otomatis diisi di render_env.txt.")
+        else:
+            print(f"Session exported ke {out} ({out.stat().st_size} bytes).")
         return
-
 
     if args.check:
         res = tg_bot.execute_health_check_job(source="cli --check", notify_cb=print)
