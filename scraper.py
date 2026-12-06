@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import io
 import json
 import os
@@ -205,35 +206,39 @@ def _wait_until(predicate: Callable[[], object], timeout: float = 20.0, interval
     return None
 
 
-def _hydrate_storage_state(page: Page) -> None:
-    if not STORAGE_STATE_FILE.exists() or HYDRATED_FLAG.exists():
-        return
-    state = json.loads(STORAGE_STATE_FILE.read_text(encoding="utf-8"))
-    cookies = state.get("cookies") or []
-    if cookies:
+@contextlib.contextmanager
+def _open_browser_context(p, headless: bool):
+    ensure_session_dir()
+    has_native_profile = (SESSION_DIR / "Default").exists()
+    if STORAGE_STATE_FILE.exists() and not has_native_profile:
+        browser = p.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        ctx = browser.new_context(
+            storage_state=str(STORAGE_STATE_FILE),
+            viewport={"width": 1280, "height": 900},
+        )
         try:
-            page.context.add_cookies(cookies)
-        except Exception:
-            pass
-    page.goto("https://web.telegram.org/k/", wait_until="domcontentloaded", timeout=60000)
-    for orig in state.get("origins") or []:
-        if "telegram.org" in orig.get("origin", ""):
-            items = orig.get("localStorage") or []
-            page.evaluate(
-                """(entries) => {
-                    for (const item of entries) {
-                        localStorage.setItem(item.name, item.value);
-                    }
-                }""",
-                items,
-            )
-    HYDRATED_FLAG.write_text("1", encoding="utf-8")
-    page.goto("about:blank")
+            yield ctx
+        finally:
+            ctx.close()
+            browser.close()
+    else:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=str(SESSION_DIR),
+            headless=headless,
+            viewport={"width": 1280, "height": 900},
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            yield ctx
+        finally:
+            ctx.close()
+
 
 def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -> None:
-    _hydrate_storage_state(page)
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-    # Wait up to 30s for either chat ready or login screen
     state = _wait_until(
         lambda: "chat" if _is_chat_ready(page) else ("login" if _is_login_screen(page) else None),
         timeout=30.0,
@@ -284,18 +289,10 @@ def run_login_session() -> str:
 
 
 def capture_login_qr() -> Path | None:
-    ensure_session_dir()
     target_url = os.getenv("TARGET_URL", DEFAULT_TARGET_URL)
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            user_data_dir=str(SESSION_DIR),
-            headless=True,
-            viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        try:
+        with _open_browser_context(p, headless=True) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            _hydrate_storage_state(page)
             page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
             _wait_until(lambda: _is_login_screen(page) or _is_chat_ready(page), timeout=25.0, interval=0.7)
             if _is_chat_ready(page):
@@ -303,9 +300,6 @@ def capture_login_qr() -> Path | None:
             time.sleep(1.5)
             page.screenshot(path=str(QR_SCREENSHOT_PATH))
             return QR_SCREENSHOT_PATH
-        finally:
-            ctx.close()
-
 
 def _extract_single_cycle(page: Page, attempt_num: int) -> tuple[list[str], str]:
     before_bubbles = _get_incoming_bubbles(page)
@@ -433,16 +427,9 @@ def run_daily_extraction(
     stopped_reason = "completed"
 
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            user_data_dir=str(SESSION_DIR),
-            headless=headless,
-            viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        try:
+        with _open_browser_context(p, headless=headless) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             _open_telegram_chat(page, target_url, login_mode=not headless)
-
             for step in range(remaining):
                 current_stats = db.get_daily_stats()
                 attempt_num = current_stats["success_count"] + 1
@@ -482,8 +469,6 @@ def run_daily_extraction(
 
                 if step < remaining - 1:
                     time.sleep(random.uniform(3.0, 5.0))
-        finally:
-            ctx.close()
 
     total_in_txt = db.sync_cookies_txt()
     final_stats = db.get_daily_stats()
