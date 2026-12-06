@@ -62,16 +62,10 @@ def _build_main_keyboard() -> types.InlineKeyboardMarkup:
 
 def _build_generate_keyboard(cookie_id: int | None = None) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
-    if cookie_id is not None:
-        kb.add(
-            types.InlineKeyboardButton("🔄 Generate Ulang", callback_data=f"act_gen_id:{cookie_id}"),
-            types.InlineKeyboardButton("⏭️ Cookie Lain", callback_data="act_pick_cookie"),
-        )
-    else:
-        kb.add(
-            types.InlineKeyboardButton("🔄 Generate Lagi", callback_data="act_generate"),
-            types.InlineKeyboardButton("🎯 Pilih Cookie", callback_data="act_pick_cookie"),
-        )
+    kb.add(
+        types.InlineKeyboardButton("🔄 Generate Random", callback_data="act_generate"),
+        types.InlineKeyboardButton("🎯 Pilih Cookie", callback_data="act_pick_cookie"),
+    )
     kb.add(
         types.InlineKeyboardButton("🩺 Cek Cookies", callback_data="act_check"),
         types.InlineKeyboardButton("🏠 Menu Start", callback_data="act_menu"),

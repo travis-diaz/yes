@@ -1,6 +1,6 @@
+import random
 import urllib.parse
 from typing import Callable
-
 from curl_cffi import requests as cf_requests
 
 import db
@@ -212,6 +212,12 @@ def generate_login_links(cookie_id: int | None = None) -> tuple[dict, str]:
     rows = db.get_all_cookies(newest_first=True)
     if cookie_id is not None:
         rows = [r for r in rows if r["id"] == cookie_id]
+    else:
+        last_id = db.get_setting("last_generated_cookie_id")
+        other_rows = [r for r in rows if str(r["id"]) != last_id]
+        same_rows = [r for r in rows if str(r["id"]) == last_id]
+        random.shuffle(other_rows)
+        rows = other_rows + same_rows
 
     if not rows:
         raise RuntimeError("Tidak ada cookies di database. Jalankan /run dulu untuk ambil cookies.")
@@ -233,6 +239,7 @@ def generate_login_links(cookie_id: int | None = None) -> tuple[dict, str]:
         try:
             token = generate_nftoken(cookie_val)
             db.mark_cookie_alive(cid)
+            db.set_setting("last_generated_cookie_id", str(cid))
             return row, format_1click_links(token)
         except ValueError as dead_err:
             if "COOKIE_DEAD" in str(dead_err):
