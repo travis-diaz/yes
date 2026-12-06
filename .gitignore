@@ -1,0 +1,11 @@
+.env
+tg_session/
+*.db
+*.db-journal
+*.db-wal
+__pycache__/
+*.pyc
+logs/
+*.log
+attempts.json
+qr_login.png
