@@ -162,9 +162,12 @@ def format_1click_links(nftoken: str) -> str:
         "✅ HP / Mobile:\n"
         f"https://www.netflix.com/unsupported?nftoken={nftoken}\n\n"
         "✅ TV / Smart TV:\n"
-        f"https://www.netflix.com/tv9?nftoken={nftoken}"
+        f"https://www.netflix.com/tv9?nftoken={nftoken}\n\n"
+        "✅ PENTING: Link Login di atas HANYA BERLAKU 1 JAM (60 menit)\n\n"
+        "📦 Tips: Buka link di browser ponsel/PC langsung (copy paste link).\n"
+        "Khusus HP: Hapus data/hapus cache aplikasi Netflix dulu | atau bisa uninstal terus instal lagi netflixnya, "
+        "lalu buka dibrowser https://www.netflix.com/clearcookies agar bersih sebelum login."
     )
-
 
 def check_all_db_cookies(progress_cb: Callable[[str], None] | None = None) -> dict:
     db.init_db()
