@@ -1,8 +1,8 @@
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Callable
-
 import telebot
 from telebot import types
 
@@ -342,4 +342,14 @@ def start_telegram_bot_polling() -> None:
         ).start()
 
     print("[TG BOT] Polling aktif (@gudangseller_bot)...")
-    bot.infinity_polling(timeout=30, long_polling_timeout=30)
+    while True:
+        try:
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=False)
+        except Exception as exc:
+            err_txt = str(exc)
+            if "409" in err_txt:
+                print("[TG BOT] 409 Conflict (ada instance lain aktif). Retry dalam 15 detik...")
+                time.sleep(15)
+            else:
+                print(f"[TG BOT] Polling error: {err_txt}. Retry dalam 5 detik...")
+                time.sleep(5)
