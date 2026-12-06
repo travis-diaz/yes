@@ -285,7 +285,7 @@ def start_telegram_bot_polling() -> None:
     def _send_start_menu(chat_id: int, reply_to_msg=None) -> None:
         stats = db.get_daily_stats()
         text = (
-            "🤖 SkyStore Netflix Cookie Bot aktif.\n\n"
+            "🤖 Netflix Server Handal aktif.\n\n"
             f"Admin Chat ID: {chat_id}\n"
             f"Kuota Hari Ini ({stats['date']}): {stats['success_count']}/{stats['max_limit']}\n"
             f"Total Cookies DB: {stats['total_cookies']}\n\n"

@@ -116,7 +116,7 @@ def start_daemon() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SkyStore Netflix Cookie Bot")
+    parser = argparse.ArgumentParser(description="Netflix Server Handal")
     parser.add_argument("--login", action="store_true", help="Buka browser visible untuk login Telegram Web pertama kali")
     parser.add_argument("--run-now", action="store_true", help="Jalankan pengambilan cookies sekarang (maks 7x/hari)")
     parser.add_argument("--check", action="store_true", help="Cek seluruh cookies di DB dan hapus yang mati")
