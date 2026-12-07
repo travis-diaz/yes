@@ -19,13 +19,24 @@ SESSION_DIR = Path(os.getenv("TG_SESSION_DIR", "tg_session"))
 STORAGE_STATE_FILE = SESSION_DIR / "storage_state.json"
 HYDRATED_FLAG = SESSION_DIR / ".hydrated"
 QR_SCREENSHOT_PATH = Path("qr_login.png")
+CHROMIUM_ARGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--no-first-run",
+    "--disable-blink-features=AutomationControlled",
+]
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def ensure_session_dir() -> None:
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
-    if any(p for p in SESSION_DIR.iterdir() if p.name not in ("storage_state.json", ".hydrated")):
-        return
-    if STORAGE_STATE_FILE.exists():
+    if (SESSION_DIR / "Default").exists():
         return
     b64_data = os.getenv("TG_SESSION_B64", "").strip()
     if not b64_data:
@@ -124,6 +135,15 @@ def _is_chat_ready(page: Page) -> bool:
     )
 
 
+def _is_chatlist_ready(page: Page) -> bool:
+    return bool(
+        page.evaluate(
+            """() => {
+                return Boolean(document.querySelector('#column-left .chatlist, .chatlist-chat, .input-search-input'));
+            }"""
+        )
+    )
+
 def _get_incoming_bubbles(page: Page) -> list[dict]:
     return page.evaluate(
         """() => {
@@ -213,11 +233,12 @@ def _open_browser_context(p, headless: bool):
     if STORAGE_STATE_FILE.exists() and not has_native_profile:
         browser = p.chromium.launch(
             headless=headless,
-            args=["--disable-blink-features=AutomationControlled"],
+            args=CHROMIUM_ARGS,
         )
         ctx = browser.new_context(
             storage_state=str(STORAGE_STATE_FILE),
             viewport={"width": 1280, "height": 900},
+            user_agent=BROWSER_USER_AGENT,
         )
         try:
             yield ctx
@@ -229,7 +250,8 @@ def _open_browser_context(p, headless: bool):
             user_data_dir=str(SESSION_DIR),
             headless=headless,
             viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
+            user_agent=BROWSER_USER_AGENT,
+            args=CHROMIUM_ARGS,
         )
         try:
             yield ctx
@@ -238,12 +260,33 @@ def _open_browser_context(p, headless: bool):
 
 
 def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -> None:
-    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+    page.goto(target_url, wait_until="domcontentloaded", timeout=90000)
     state = _wait_until(
-        lambda: "chat" if _is_chat_ready(page) else ("login" if _is_login_screen(page) else None),
-        timeout=30.0,
-        interval=0.7,
+        lambda: (
+            "chat"
+            if _is_chat_ready(page)
+            else ("login" if _is_login_screen(page) else ("chatlist" if _is_chatlist_ready(page) else None))
+        ),
+        timeout=65.0,
+        interval=0.8,
     )
+
+    if state == "chatlist":
+        # Logged in, give SPA a moment or re-navigate to bot hash route
+        if not _wait_until(lambda: _is_chat_ready(page), timeout=12.0, interval=0.6):
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            if not _wait_until(lambda: _is_chat_ready(page), timeout=20.0, interval=0.6):
+                # Search bot username fallback
+                try:
+                    search = page.locator(".input-search-input").first
+                    search.click(timeout=5000)
+                    search.fill("skystoreautobot")
+                    time.sleep(2.5)
+                    page.locator(".search-group-contacts .chatlist-chat, .chatlist-chat").first.click(timeout=8000)
+                    _wait_until(lambda: _is_chat_ready(page), timeout=15.0, interval=0.5)
+                except Exception:
+                    pass
+        state = "chat" if _is_chat_ready(page) else state
 
     if state == "login" or (state is None and _is_login_screen(page)):
         try:
@@ -252,19 +295,24 @@ def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -
             pass
         if not login_mode:
             raise LoginRequiredError(
-                "Telegram Web belum login. Jalankan `python main.py --login` (atau kirim /qr ke bot) untuk scan QR sekali."
+                "Telegram Web belum login. Jalankan `python main.py --login` lalu `python main.py --export-session`."
             )
         print("[LOGIN] Silakan scan QR Code atau login nomor HP di browser (maks 180 detik)...")
         logged_in = _wait_until(lambda: _is_chat_ready(page), timeout=180.0, interval=1.0)
         if not logged_in:
             raise LoginRequiredError("Login timeout setelah 180 detik.")
-        # Re-open target bot URL once logged in to ensure chat is focused
         page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
         _wait_until(lambda: _is_chat_ready(page), timeout=30.0, interval=0.5)
         time.sleep(2.5)
-    elif state is None:
-        raise RuntimeError("Halaman Telegram Web K gagal dimuat (timeout menunggu chat/login).")
-
+    elif state != "chat":
+        try:
+            page.screenshot(path=str(QR_SCREENSHOT_PATH))
+        except Exception:
+            pass
+        diag = page.evaluate(
+            "() => ({url: location.href, title: document.title, text: (document.body?.innerText || '').slice(0, 160)})"
+        )
+        raise RuntimeError(f"Halaman Telegram Web K gagal dimuat (timeout menunggu chat/login): {diag}")
     # Verify target chat opened (if search needed, fallback)
     time.sleep(1.5)
 
