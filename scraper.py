@@ -172,15 +172,57 @@ def _get_incoming_bubbles(page: Page) -> list[dict]:
 def _click_inline_button(page: Page, target_mid: str, pattern: str) -> None:
     regex = re.compile(pattern, re.I)
     if target_mid:
-        loc = page.locator(f'.chat.active .bubble[data-mid="{target_mid}"] .reply-markup-button, .bubble[data-mid="{target_mid}"] .reply-markup-button').filter(has_text=regex).first
+        loc = page.locator(f'.chat.active .bubble[data-mid="{target_mid}"] .reply-markup-button').filter(has_text=regex).first
+        if loc.count() == 0:
+            loc = page.locator(f'.bubble[data-mid="{target_mid}"] .reply-markup-button').filter(has_text=regex).first
     else:
         loc = page.locator(".chat.active .bubbles-group .bubble:not(.is-out) .reply-markup-button").filter(has_text=regex).last
     loc.wait_for(state="visible", timeout=20000)
     loc.evaluate("el => el.scrollIntoView({ block: 'center', inline: 'nearest' })")
-    time.sleep(0.3)
-    loc.click(timeout=10000)
+    time.sleep(0.35)
+    try:
+        loc.click(force=True, timeout=10000)
+    except Exception:
+        loc.evaluate("el => el.click()")
 
 
+def _dom_click_inline_button(page: Page, target_mid: str, pattern: str) -> bool:
+    return bool(
+        page.evaluate(
+            """([mid, pat]) => {
+                const re = new RegExp(pat, 'i');
+                const scope = mid
+                    ? document.querySelector(`.chat.active .bubble[data-mid="${mid}"], .bubble[data-mid="${mid}"]`)
+                    : document.querySelector('.chat.active');
+                if (!scope) return false;
+                const btns = Array.from(scope.querySelectorAll('.reply-markup-button'));
+                for (let i = btns.length - 1; i >= 0; i--) {
+                    if (re.test((btns[i].innerText || '').trim())) {
+                        btns[i].scrollIntoView({ block: 'center' });
+                        btns[i].click();
+                        return true;
+                    }
+                }
+                return false;
+            }""",
+            [target_mid, pattern],
+        )
+    )
+
+
+def _get_max_bubble_mid(page: Page) -> int:
+    val = page.evaluate(
+        """() => {
+            const all = Array.from(document.querySelectorAll('.chat.active .bubbles-group .bubble, .bubbles-group .bubble'));
+            let mx = 0;
+            for (const el of all) {
+                const m = parseInt(el.getAttribute('data-mid') || '0', 10);
+                if (m > mx && m < 1000000000) mx = m;
+            }
+            return mx;
+        }"""
+    )
+    return int(val or 0)
 def _mid_num(mid: str) -> int:
     try:
         return int(mid)
@@ -313,9 +355,8 @@ def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -
             "() => ({url: location.href, title: document.title, text: (document.body?.innerText || '').slice(0, 160)})"
         )
         raise RuntimeError(f"Halaman Telegram Web K gagal dimuat (timeout menunggu chat/login): {diag}")
-    # Verify target chat opened (if search needed, fallback)
+    _wait_until(lambda: _get_max_bubble_mid(page) > 0, timeout=8.0, interval=0.5)
     time.sleep(1.5)
-
 
 def run_login_session() -> str:
     ensure_session_dir()
@@ -354,32 +395,52 @@ def _extract_single_cycle(
     attempt_num: int,
     step_cb: Callable[[str], None] | None = None,
 ) -> tuple[list[str], str]:
-    before_bubbles = _get_incoming_bubbles(page)
-    before_max_mid = max((_mid_num(b["mid"]) for b in before_bubbles), default=0)
+    before_max_mid = _get_max_bubble_mid(page)
 
     # Step 1: /start
     if step_cb:
         step_cb(f"[{attempt_num}] Mengirim /start...")
     _send_start_command(page)
 
+    # Wait for outgoing /start bubble mid to settle so we only match replies strictly newer than it
+    def _get_sent_start_mid():
+        val = page.evaluate(
+            """(prevMax) => {
+                const outs = Array.from(document.querySelectorAll('.chat.active .bubble.is-out, .bubble.is-out'));
+                for (let i = outs.length - 1; i >= 0; i--) {
+                    const m = parseInt(outs[i].getAttribute('data-mid') || '0', 10);
+                    if (m > prevMax && m < 1000000000 && (outs[i].innerText || '').includes('/start')) {
+                        return m;
+                    }
+                }
+                return 0;
+            }""",
+            before_max_mid,
+        )
+        return int(val or 0)
+
+    sent_mid = _wait_until(_get_sent_start_mid, timeout=10.0, interval=0.4) or before_max_mid
+    reply_floor_mid = max(before_max_mid, sent_mid)
+
     def _find_garansi():
         bubbles = _get_incoming_bubbles(page)
         for b in reversed(bubbles):
-            if _mid_num(b["mid"]) <= before_max_mid:
+            m_num = _mid_num(b["mid"])
+            if m_num <= reply_floor_mid or m_num >= 1000000000:
                 continue
             if any(re.search(r"garansi\s*netflix", btn["text"], re.I) for btn in b["buttons"]):
                 return b
         return None
 
-    garansi_msg = _wait_until(_find_garansi, timeout=25.0, interval=0.5)
+    garansi_msg = _wait_until(_find_garansi, timeout=30.0, interval=0.5)
     if not garansi_msg:
         raise RuntimeError("Tombol 'Garansi Netflix' tidak muncul setelah /start.")
 
     menu_mid = garansi_msg["mid"]
     menu_text_before = garansi_msg["text"]
-    time.sleep(random.uniform(0.7, 1.3))
+    time.sleep(random.uniform(0.7, 1.2))
     if step_cb:
-        step_cb(f"[{attempt_num}] Klik tombol Garansi Netflix...")
+        step_cb(f"[{attempt_num}] Klik tombol Garansi Netflix (mid={menu_mid})...")
     _click_inline_button(page, menu_mid, r"garansi\s*netflix")
 
     # Step 2: Wait for 'Ganti Cookie NETFLIX15' on menu_mid (edited in-place) or newer bubble
@@ -387,7 +448,7 @@ def _extract_single_cycle(
         bubbles = _get_incoming_bubbles(page)
         for b in reversed(bubbles):
             m_num = _mid_num(b["mid"])
-            if m_num < _mid_num(menu_mid):
+            if m_num < _mid_num(menu_mid) or m_num >= 1000000000:
                 continue
             if any(re.search(r"ganti\s*cookie\s*netflix\s*15|netflix\s*15", btn["text"], re.I) for btn in b["buttons"]):
                 return ("button", b)
@@ -396,7 +457,11 @@ def _extract_single_cycle(
                 return ("limit", b)
         return None
 
-    res_step2 = _wait_until(_find_ganti_cookie, timeout=35.0, interval=0.6)
+    res_step2 = _wait_until(_find_ganti_cookie, timeout=8.0, interval=0.5)
+    if not res_step2:
+        # Retry click via DOM in case Playwright click hit ripple/overlay
+        _dom_click_inline_button(page, menu_mid, r"garansi\s*netflix")
+        res_step2 = _wait_until(_find_ganti_cookie, timeout=28.0, interval=0.6)
     if not res_step2:
         raise RuntimeError("Tombol 'Ganti Cookie NETFLIX15' tidak muncul setelah klik Garansi Netflix.")
     if res_step2[0] == "limit":
@@ -405,14 +470,12 @@ def _extract_single_cycle(
     target_msg = res_step2[1]
     target_mid = target_msg["mid"]
     snap_text = target_msg["text"]
-    snap_max_mid = max((_mid_num(b["mid"]) for b in _get_incoming_bubbles(page)), default=_mid_num(target_mid))
+    snap_max_mid = max((_mid_num(b["mid"]) for b in _get_incoming_bubbles(page) if _mid_num(b["mid"]) < 1000000000), default=_mid_num(target_mid))
 
-    time.sleep(random.uniform(0.7, 1.3))
+    time.sleep(random.uniform(0.7, 1.2))
     if step_cb:
-        step_cb(f"[{attempt_num}] Klik tombol Ganti Cookie NETFLIX15...")
+        step_cb(f"[{attempt_num}] Klik tombol Ganti Cookie NETFLIX15 (mid={target_mid})...")
     _click_inline_button(page, target_mid, r"ganti\s*cookie\s*netflix\s*15|netflix\s*15")
-
-    # Step 3: Wait for cookie payload in reply (in-place edit of target_mid or new bubble)
     def _find_cookie_reply():
         bubbles = _get_incoming_bubbles(page)
         for b in reversed(bubbles):
