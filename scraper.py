@@ -90,14 +90,15 @@ LIMIT_KEYWORDS = (
     "batas harian",
     "limit harian",
     "sudah mencapai batas",
+    "batas pergantian",
     "sudah limit",
-    "maksimal 7",
-    "7 kali",
-    "7x",
+    "limit tercapai",
     "coba lagi besok",
     "kuota habis",
     "stok habis",
     "stok kosong",
+    "habis hari ini",
+    "7/7x",
 )
 
 
@@ -223,6 +224,24 @@ def _get_max_bubble_mid(page: Page) -> int:
         }"""
     )
     return int(val or 0)
+def _get_popup_or_toast_text(page: Page) -> str:
+    return (
+        page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('.toast, .popup-confirmation .popup-description, .popup .popup-body, .popup-text'));
+                for (const el of els) {
+                    if (el.offsetParent !== null || el.classList.contains('toast')) {
+                        const t = (el.innerText || '').trim();
+                        if (t) return t;
+                    }
+                }
+                return '';
+            }"""
+        )
+        or ""
+    )
+
+
 def _mid_num(mid: str) -> int:
     try:
         return int(mid)
@@ -472,15 +491,26 @@ def _extract_single_cycle(
     snap_text = target_msg["text"]
     snap_max_mid = max((_mid_num(b["mid"]) for b in _get_incoming_bubbles(page) if _mid_num(b["mid"]) < 1000000000), default=_mid_num(target_mid))
 
+    quota_match = re.search(r"ganti\s*hari\s*ini\s*:\s*(\d+)\s*/\s*(\d+)", snap_text, re.I)
+    if quota_match:
+        used_q, max_q = int(quota_match.group(1)), int(quota_match.group(2))
+        if used_q >= max_q:
+            raise DailyLimitFromBotError(f"Kuota Ganti Cookie hari ini di @skystoreautobot sudah penuh ({used_q}/{max_q}x).")
+
     time.sleep(random.uniform(0.7, 1.2))
     if step_cb:
         step_cb(f"[{attempt_num}] Klik tombol Ganti Cookie NETFLIX15 (mid={target_mid})...")
     _click_inline_button(page, target_mid, r"ganti\s*cookie\s*netflix\s*15|netflix\s*15")
+
     def _find_cookie_reply():
+        toast = _get_popup_or_toast_text(page)
+        if toast and (_check_limit_message(toast) or "ganti" in toast.lower() or "cookie" in toast.lower()):
+            if _check_limit_message(toast):
+                return ("limit", toast, [])
         bubbles = _get_incoming_bubbles(page)
         for b in reversed(bubbles):
             m_num = _mid_num(b["mid"])
-            if m_num < _mid_num(target_mid):
+            if m_num < _mid_num(target_mid) or m_num >= 1000000000:
                 continue
             changed = (m_num > snap_max_mid) or (b["mid"] == target_mid and b["text"] != snap_text)
             if not changed:
@@ -492,9 +522,13 @@ def _extract_single_cycle(
                 return ("limit", b["text"], [])
         return None
 
-    res_step3 = _wait_until(_find_cookie_reply, timeout=35.0, interval=0.6)
+    res_step3 = _wait_until(_find_cookie_reply, timeout=8.0, interval=0.5)
     if not res_step3:
-        raise RuntimeError(f"Timeout menunggu balasan cookie NetflixId pada attempt #{attempt_num}.")
+        _dom_click_inline_button(page, target_mid, r"ganti\s*cookie\s*netflix\s*15|netflix\s*15")
+        res_step3 = _wait_until(_find_cookie_reply, timeout=28.0, interval=0.6)
+    if not res_step3:
+        toast = _get_popup_or_toast_text(page)
+        raise RuntimeError(f"Timeout menunggu balasan cookie NetflixId pada attempt #{attempt_num}. popup={toast!r}")
     if res_step3[0] == "limit":
         raise DailyLimitFromBotError(res_step3[1])
 
