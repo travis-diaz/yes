@@ -126,14 +126,20 @@ def _is_chat_ready(page: Page) -> bool:
     return bool(
         page.evaluate(
             """() => {
-                const input = document.querySelector('.input-message-input');
-                const startBtn = document.querySelector('.chat-input-control-button');
-                const chat = document.querySelector('.chat, .bubbles-group');
-                return Boolean((input || startBtn) && chat);
+                const chat = document.querySelector('.chat.active');
+                if (!chat) return false;
+                const input = chat.querySelector('.input-message-input');
+                const inputVis = Boolean(input && input.offsetParent !== null);
+                const startBtns = Array.from(chat.querySelectorAll('.chat-input-control-button'));
+                const startVis = startBtns.some(b => {
+                    if (b.classList.contains('hide') || b.offsetParent === null) return false;
+                    const t = (b.innerText || '').trim().toUpperCase();
+                    return t === 'START' || t === 'MULAI' || t === '/START';
+                });
+                return inputVis || startVis;
             }"""
         )
     )
-
 
 def _is_chatlist_ready(page: Page) -> bool:
     return bool(
@@ -147,7 +153,7 @@ def _is_chatlist_ready(page: Page) -> bool:
 def _get_incoming_bubbles(page: Page) -> list[dict]:
     return page.evaluate(
         """() => {
-            const bubbles = Array.from(document.querySelectorAll('.bubbles-group .bubble:not(.is-out)'));
+            const bubbles = Array.from(document.querySelectorAll('.chat.active .bubbles-group .bubble:not(.is-out), .bubbles-group .bubble:not(.is-out)'));
             return bubbles.map((el) => {
                 const mid = el.getAttribute('data-mid') || el.dataset.mid || '';
                 const msgEl = el.querySelector('.message');
@@ -166,11 +172,12 @@ def _get_incoming_bubbles(page: Page) -> list[dict]:
 def _click_inline_button(page: Page, target_mid: str, pattern: str) -> None:
     regex = re.compile(pattern, re.I)
     if target_mid:
-        loc = page.locator(f'.bubble[data-mid="{target_mid}"] .reply-markup-button').filter(has_text=regex).first
+        loc = page.locator(f'.chat.active .bubble[data-mid="{target_mid}"] .reply-markup-button, .bubble[data-mid="{target_mid}"] .reply-markup-button').filter(has_text=regex).first
     else:
-        loc = page.locator(".bubbles-group .bubble:not(.is-out) .reply-markup-button").filter(has_text=regex).last
-    loc.wait_for(state="visible", timeout=15000)
-    loc.scroll_into_view_if_needed(timeout=10000)
+        loc = page.locator(".chat.active .bubbles-group .bubble:not(.is-out) .reply-markup-button").filter(has_text=regex).last
+    loc.wait_for(state="visible", timeout=20000)
+    loc.evaluate("el => el.scrollIntoView({ block: 'center', inline: 'nearest' })")
+    time.sleep(0.3)
     loc.click(timeout=10000)
 
 
@@ -189,7 +196,7 @@ def _check_limit_message(text: str) -> bool:
 def _send_start_command(page: Page) -> None:
     clicked_start = page.evaluate(
         """() => {
-            const btns = Array.from(document.querySelectorAll('.chat-input-control-button'));
+            const btns = Array.from(document.querySelectorAll('.chat.active .chat-input-control-button, .chat-input-control-button'));
             for (const b of btns) {
                 if (b.classList.contains('hide') || b.offsetParent === null) continue;
                 const t = (b.innerText || '').trim().toUpperCase();
@@ -204,12 +211,11 @@ def _send_start_command(page: Page) -> None:
     if clicked_start:
         return
 
-    input_box = page.locator(".input-message-input").first
-    input_box.wait_for(state="visible", timeout=15000)
+    input_box = page.locator(".chat.active .input-message-input").first
+    input_box.wait_for(state="visible", timeout=25000)
     input_box.click()
     input_box.fill("/start")
     page.keyboard.press("Enter")
-
 def _wait_until(predicate: Callable[[], object], timeout: float = 20.0, interval: float = 0.5):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -390,7 +396,7 @@ def _extract_single_cycle(
                 return ("limit", b)
         return None
 
-    res_step2 = _wait_until(_find_ganti_cookie, timeout=25.0, interval=0.5)
+    res_step2 = _wait_until(_find_ganti_cookie, timeout=35.0, interval=0.6)
     if not res_step2:
         raise RuntimeError("Tombol 'Ganti Cookie NETFLIX15' tidak muncul setelah klik Garansi Netflix.")
     if res_step2[0] == "limit":
@@ -423,7 +429,7 @@ def _extract_single_cycle(
                 return ("limit", b["text"], [])
         return None
 
-    res_step3 = _wait_until(_find_cookie_reply, timeout=30.0, interval=0.6)
+    res_step3 = _wait_until(_find_cookie_reply, timeout=35.0, interval=0.6)
     if not res_step3:
         raise RuntimeError(f"Timeout menunggu balasan cookie NetflixId pada attempt #{attempt_num}.")
     if res_step3[0] == "limit":
