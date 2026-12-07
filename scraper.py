@@ -163,27 +163,22 @@ def _get_incoming_bubbles(page: Page) -> list[dict]:
     )
 
 
-def _click_latest_inline_button(page: Page, pattern: str) -> tuple[bool, str]:
-    result = page.evaluate(
-        """(pat) => {
-            const re = new RegExp(pat, 'i');
-            const bubbles = Array.from(document.querySelectorAll('.bubbles-group .bubble:not(.is-out)'));
-            for (let i = bubbles.length - 1; i >= 0; i--) {
-                const btns = Array.from(bubbles[i].querySelectorAll('.reply-markup-button'));
-                for (const b of btns) {
-                    const txt = (b.innerText || '').trim();
-                    if (re.test(txt)) {
-                        b.scrollIntoView({ block: 'center' });
-                        b.click();
-                        return { clicked: true, mid: bubbles[i].getAttribute('data-mid') || '', text: txt };
-                    }
-                }
-            }
-            return { clicked: false, mid: '', text: '' };
-        }""",
-        pattern,
-    )
-    return bool(result.get("clicked")), result.get("mid", "")
+def _click_inline_button(page: Page, target_mid: str, pattern: str) -> None:
+    regex = re.compile(pattern, re.I)
+    if target_mid:
+        loc = page.locator(f'.bubble[data-mid="{target_mid}"] .reply-markup-button').filter(has_text=regex).first
+    else:
+        loc = page.locator(".bubbles-group .bubble:not(.is-out) .reply-markup-button").filter(has_text=regex).last
+    loc.wait_for(state="visible", timeout=15000)
+    loc.scroll_into_view_if_needed(timeout=10000)
+    loc.click(timeout=10000)
+
+
+def _mid_num(mid: str) -> int:
+    try:
+        return int(mid)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _check_limit_message(text: str) -> bool:
@@ -194,8 +189,9 @@ def _check_limit_message(text: str) -> bool:
 def _send_start_command(page: Page) -> None:
     clicked_start = page.evaluate(
         """() => {
-            const btns = Array.from(document.querySelectorAll('.chat-input-control-button, button'));
+            const btns = Array.from(document.querySelectorAll('.chat-input-control-button'));
             for (const b of btns) {
+                if (b.classList.contains('hide') || b.offsetParent === null) continue;
                 const t = (b.innerText || '').trim().toUpperCase();
                 if (t === 'START' || t === 'MULAI' || t === '/START') {
                     b.click();
@@ -211,10 +207,8 @@ def _send_start_command(page: Page) -> None:
     input_box = page.locator(".input-message-input").first
     input_box.wait_for(state="visible", timeout=15000)
     input_box.click()
-    input_box.fill("")
-    input_box.type("/start", delay=30)
+    input_box.fill("/start")
     page.keyboard.press("Enter")
-
 
 def _wait_until(predicate: Callable[[], object], timeout: float = 20.0, interval: float = 0.5):
     deadline = time.time() + timeout
@@ -349,99 +343,93 @@ def capture_login_qr() -> Path | None:
             page.screenshot(path=str(QR_SCREENSHOT_PATH))
             return QR_SCREENSHOT_PATH
 
-def _extract_single_cycle(page: Page, attempt_num: int) -> tuple[list[str], str]:
+def _extract_single_cycle(
+    page: Page,
+    attempt_num: int,
+    step_cb: Callable[[str], None] | None = None,
+) -> tuple[list[str], str]:
     before_bubbles = _get_incoming_bubbles(page)
-    before_count = len(before_bubbles)
-    before_last_mid = before_bubbles[-1]["mid"] if before_bubbles else ""
-    before_last_text = before_bubbles[-1]["text"] if before_bubbles else ""
+    before_max_mid = max((_mid_num(b["mid"]) for b in before_bubbles), default=0)
 
     # Step 1: /start
+    if step_cb:
+        step_cb(f"[{attempt_num}] Mengirim /start...")
     _send_start_command(page)
 
     def _find_garansi():
         bubbles = _get_incoming_bubbles(page)
         for b in reversed(bubbles):
-            is_newer = (len(bubbles) > before_count) or (b["mid"] != before_last_mid) or (b["text"] != before_last_text)
-            if not is_newer:
+            if _mid_num(b["mid"]) <= before_max_mid:
                 continue
             if any(re.search(r"garansi\s*netflix", btn["text"], re.I) for btn in b["buttons"]):
                 return b
         return None
 
-    garansi_msg = _wait_until(_find_garansi, timeout=22.0, interval=0.5)
+    garansi_msg = _wait_until(_find_garansi, timeout=25.0, interval=0.5)
     if not garansi_msg:
-        # Fallback: maybe button is already in the latest visible menu without new mid
-        clicked, _ = _click_latest_inline_button(page, r"garansi\s*netflix")
-        if not clicked:
-            raise RuntimeError("Tombol 'Garansi Netflix' tidak muncul setelah /start.")
-    else:
-        time.sleep(random.uniform(0.8, 1.5))
-        clicked, _ = _click_latest_inline_button(page, r"garansi\s*netflix")
-        if not clicked:
-            raise RuntimeError("Gagal klik tombol 'Garansi Netflix'.")
+        raise RuntimeError("Tombol 'Garansi Netflix' tidak muncul setelah /start.")
 
-    snap_after_garansi = _get_incoming_bubbles(page)
-    mid_snap = snap_after_garansi[-1]["mid"] if snap_after_garansi else ""
-    txt_snap = snap_after_garansi[-1]["text"] if snap_after_garansi else ""
-    cnt_snap = len(snap_after_garansi)
+    menu_mid = garansi_msg["mid"]
+    menu_text_before = garansi_msg["text"]
+    time.sleep(random.uniform(0.7, 1.3))
+    if step_cb:
+        step_cb(f"[{attempt_num}] Klik tombol Garansi Netflix...")
+    _click_inline_button(page, menu_mid, r"garansi\s*netflix")
 
-    # Step 2: Wait for 'Ganti Cookie NETFLIX15'
+    # Step 2: Wait for 'Ganti Cookie NETFLIX15' on menu_mid (edited in-place) or newer bubble
     def _find_ganti_cookie():
         bubbles = _get_incoming_bubbles(page)
-        if not bubbles:
-            return None
-        latest = bubbles[-1]
-        changed = (len(bubbles) > cnt_snap) or (latest["mid"] != mid_snap) or (latest["text"] != txt_snap)
-        for b in reversed(bubbles[-3:]):
+        for b in reversed(bubbles):
+            m_num = _mid_num(b["mid"])
+            if m_num < _mid_num(menu_mid):
+                continue
             if any(re.search(r"ganti\s*cookie\s*netflix\s*15|netflix\s*15", btn["text"], re.I) for btn in b["buttons"]):
-                if changed or b["mid"] != before_last_mid:
-                    return ("button", b)
-        if changed and _check_limit_message(latest["text"]):
-            return ("limit", latest)
+                return ("button", b)
+            is_edited_or_new = (m_num > _mid_num(menu_mid)) or (b["text"] != menu_text_before)
+            if is_edited_or_new and _check_limit_message(b["text"]):
+                return ("limit", b)
         return None
 
-    res_step2 = _wait_until(_find_ganti_cookie, timeout=22.0, interval=0.5)
-    if res_step2 and res_step2[0] == "limit":
-        raise DailyLimitFromBotError(res_step2[1]["text"])
+    res_step2 = _wait_until(_find_ganti_cookie, timeout=25.0, interval=0.5)
     if not res_step2:
-        clicked, _ = _click_latest_inline_button(page, r"ganti\s*cookie\s*netflix\s*15|netflix\s*15")
-        if not clicked:
-            raise RuntimeError("Tombol 'Ganti Cookie NETFLIX15' tidak ditemukan.")
-    else:
-        time.sleep(random.uniform(0.8, 1.5))
-        clicked, _ = _click_latest_inline_button(page, r"ganti\s*cookie\s*netflix\s*15|netflix\s*15")
-        if not clicked:
-            raise RuntimeError("Gagal klik tombol 'Ganti Cookie NETFLIX15'.")
+        raise RuntimeError("Tombol 'Ganti Cookie NETFLIX15' tidak muncul setelah klik Garansi Netflix.")
+    if res_step2[0] == "limit":
+        raise DailyLimitFromBotError(res_step2[1]["text"])
 
-    snap_before_cookie = _get_incoming_bubbles(page)
-    mid_cookie_snap = snap_before_cookie[-1]["mid"] if snap_before_cookie else ""
-    txt_cookie_snap = snap_before_cookie[-1]["text"] if snap_before_cookie else ""
-    cnt_cookie_snap = len(snap_before_cookie)
+    target_msg = res_step2[1]
+    target_mid = target_msg["mid"]
+    snap_text = target_msg["text"]
+    snap_max_mid = max((_mid_num(b["mid"]) for b in _get_incoming_bubbles(page)), default=_mid_num(target_mid))
 
-    # Step 3: Wait for cookie payload in reply
+    time.sleep(random.uniform(0.7, 1.3))
+    if step_cb:
+        step_cb(f"[{attempt_num}] Klik tombol Ganti Cookie NETFLIX15...")
+    _click_inline_button(page, target_mid, r"ganti\s*cookie\s*netflix\s*15|netflix\s*15")
+
+    # Step 3: Wait for cookie payload in reply (in-place edit of target_mid or new bubble)
     def _find_cookie_reply():
         bubbles = _get_incoming_bubbles(page)
-        if not bubbles:
-            return None
-        # Check last 2 bubbles in case bot sent menu + cookie message
-        for b in reversed(bubbles[-2:]):
+        for b in reversed(bubbles):
+            m_num = _mid_num(b["mid"])
+            if m_num < _mid_num(target_mid):
+                continue
+            changed = (m_num > snap_max_mid) or (b["mid"] == target_mid and b["text"] != snap_text)
+            if not changed:
+                continue
             cookies_found = db.parse_netflix_cookies(b["text"])
-            changed = (len(bubbles) > cnt_cookie_snap) or (b["mid"] != mid_cookie_snap) or (b["text"] != txt_cookie_snap)
-            if cookies_found and (changed or b["text"] != before_last_text):
+            if cookies_found:
                 return ("ok", b["text"], cookies_found)
-            if changed and _check_limit_message(b["text"]):
+            if _check_limit_message(b["text"]):
                 return ("limit", b["text"], [])
         return None
 
-    res_step3 = _wait_until(_find_cookie_reply, timeout=25.0, interval=0.6)
+    res_step3 = _wait_until(_find_cookie_reply, timeout=30.0, interval=0.6)
     if not res_step3:
         raise RuntimeError(f"Timeout menunggu balasan cookie NetflixId pada attempt #{attempt_num}.")
     if res_step3[0] == "limit":
         raise DailyLimitFromBotError(res_step3[1])
 
     return res_step3[2], res_step3[1]
-
-
 def run_daily_extraction(
     progress_cb: Callable[[str], None] | None = None,
     headless: bool | None = None,
@@ -473,7 +461,7 @@ def run_daily_extraction(
     fetched_this_run = 0
     errors: list[str] = []
     stopped_reason = "completed"
-
+    consecutive_errors = 0
     with sync_playwright() as p:
         with _open_browser_context(p, headless=headless) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -485,17 +473,16 @@ def run_daily_extraction(
                     progress_cb(f"[{attempt_num}/{current_stats['max_limit']}] Mengambil cookie dari @skystoreautobot...")
 
                 try:
-                    found_cookies, raw_msg = _extract_single_cycle(page, attempt_num)
+                    found_cookies, raw_msg = _extract_single_cycle(page, attempt_num, step_cb=print)
                     new_saved = 0
                     for c in found_cookies:
                         inserted, _ = db.save_cookie(c, raw_msg, attempt_num)
                         if inserted:
                             new_saved += 1
-                    # Count 1 successful extraction cycle even if duplicate cookie returned, or count new_saved?
-                    # Bot quota at @skystoreautobot counts each Ganti Cookie request (max 7x/day).
                     db.record_attempt(f"ok (+{new_saved} new)", success_increment=1)
                     db.sync_cookies_txt()
                     fetched_this_run += 1
+                    consecutive_errors = 0
                     if progress_cb:
                         progress_cb(
                             f"[{attempt_num}/{current_stats['max_limit']}] Berhasil ambil {len(found_cookies)} cookie ({new_saved} baru) & simpan ke DB + cookies.txt."
@@ -512,8 +499,12 @@ def run_daily_extraction(
                     err_txt = str(exc)
                     db.record_attempt(f"error: {err_txt[:120]}", success_increment=0)
                     errors.append(err_txt)
+                    consecutive_errors += 1
                     if progress_cb:
                         progress_cb(f"Attempt #{attempt_num} gagal: {err_txt}")
+                    if consecutive_errors >= 2:
+                        stopped_reason = f"aborted_after_errors: {err_txt[:120]}"
+                        break
 
                 if step < remaining - 1:
                     time.sleep(random.uniform(3.0, 5.0))
