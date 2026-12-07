@@ -91,6 +91,8 @@ LIMIT_KEYWORDS = (
     "limit harian",
     "sudah mencapai batas",
     "batas pergantian",
+    "maksimal pergantian",
+    "melebihi batas",
     "sudah limit",
     "limit tercapai",
     "coba lagi besok",
@@ -98,7 +100,6 @@ LIMIT_KEYWORDS = (
     "stok habis",
     "stok kosong",
     "habis hari ini",
-    "7/7x",
 )
 
 
@@ -490,12 +491,6 @@ def _extract_single_cycle(
     target_mid = target_msg["mid"]
     snap_text = target_msg["text"]
     snap_max_mid = max((_mid_num(b["mid"]) for b in _get_incoming_bubbles(page) if _mid_num(b["mid"]) < 1000000000), default=_mid_num(target_mid))
-
-    quota_match = re.search(r"ganti\s*hari\s*ini\s*:\s*(\d+)\s*/\s*(\d+)", snap_text, re.I)
-    if quota_match:
-        used_q, max_q = int(quota_match.group(1)), int(quota_match.group(2))
-        if used_q >= max_q:
-            raise DailyLimitFromBotError(f"Kuota Ganti Cookie hari ini di @skystoreautobot sudah penuh ({used_q}/{max_q}x).")
 
     time.sleep(random.uniform(0.7, 1.2))
     if step_cb:
