@@ -1,8 +1,12 @@
+import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable
+
 import telebot
 from telebot import types
 
@@ -12,6 +16,8 @@ import netflix_service
 import scraper
 
 _run_lock = threading.Lock()
+_active_job: dict = {"name": None, "started_at": 0.0, "proc": None}
+_WORKER_TIMEOUT_SEC = int(os.getenv("WORKER_TIMEOUT_SEC", "360"))
 
 
 def _get_bot() -> telebot.TeleBot | None:
@@ -56,7 +62,14 @@ def _build_main_keyboard() -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("📄 Kirim cookies.txt", callback_data="act_cookies"),
         types.InlineKeyboardButton("📱 QR Login", callback_data="act_qr"),
         types.InlineKeyboardButton("☁️ Push GitHub", callback_data="act_push"),
+        types.InlineKeyboardButton("🛑 Unlock Job", callback_data="act_unlock"),
     )
+    return kb
+
+
+def _build_busy_keyboard() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("🛑 Paksa Stop & Unlock (/unlock)", callback_data="act_unlock"))
     return kb
 
 
@@ -85,6 +98,7 @@ def _build_reply_keyboard() -> types.ReplyKeyboardMarkup:
     )
     return rk
 
+
 def notify_admin(text: str) -> None:
     bot = _get_bot()
     chat_id = _get_admin_chat_id()
@@ -108,61 +122,179 @@ def send_admin_document(file_path: Path, caption: str = "") -> None:
         print(f"[TG] Gagal kirim file: {exc}")
 
 
-def execute_extraction_job(source: str = "manual", notify_cb: Callable[[str], None] | None = None) -> dict | None:
+def _send_busy_message(notify_cb: Callable[[str], None] | None, chat_id: int | None = None) -> None:
+    elapsed = int(time.time() - (_active_job.get("started_at") or time.time()))
+    job_name = _active_job.get("name") or "unknown"
+    msg = (
+        f"Proses '{job_name}' masih berjalan ({elapsed} detik).\n"
+        "Jika macet/hang, klik tombol di bawah atau kirim /unlock."
+    )
+    bot = _get_bot()
+    target_id = chat_id or _get_admin_chat_id()
+    if bot and target_id:
+        try:
+            bot.send_message(target_id, msg, reply_markup=_build_busy_keyboard())
+            return
+        except Exception:
+            pass
+    if notify_cb:
+        notify_cb(msg)
+
+
+def force_unlock_active_job() -> str:
+    proc = _active_job.get("proc")
+    prev_name = _active_job.get("name")
+    killed = False
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+            killed = True
+        except Exception:
+            pass
+    _active_job["proc"] = None
+    _active_job["name"] = None
+    _active_job["started_at"] = 0.0
+    if _run_lock.locked():
+        try:
+            _run_lock.release()
+        except RuntimeError:
+            pass
+    if prev_name:
+        return f"Job '{prev_name}' dihentikan ({'process killed' if killed else 'lock cleared'}). Siap dijalankan lagi."
+    return "Tidak ada job aktif. Lock dalam keadaan bersih."
+
+
+def execute_extraction_job(
+    source: str = "manual",
+    notify_cb: Callable[[str], None] | None = None,
+    chat_id: int | None = None,
+) -> dict | None:
     if not _run_lock.acquire(blocking=False):
-        msg = "Proses lain sedang berjalan. Tunggu selesai dulu."
-        if notify_cb:
-            notify_cb(msg)
+        _send_busy_message(notify_cb, chat_id=chat_id)
         return None
 
     log_fn = notify_cb or notify_admin
+    _active_job["name"] = source
+    _active_job["started_at"] = time.time()
+    _active_job["proc"] = None
+
     try:
         log_fn(f"[START] Ekstraksi cookies Netflix dimulai ({source})...")
-        result = scraper.run_daily_extraction(progress_cb=log_fn)
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "main.py", "--worker-extract"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        _active_job["proc"] = proc
 
-        git_msg = "GitHub auto-push dinonaktifkan."
-        if os.getenv("AUTO_GIT_PUSH", "true").lower() == "true":
-            ok, gmsg = git_sync.push_to_github(
-                commit_message=f"Sync ({result['date']}): {result['success_today']}/{result['max_limit']}"
-            )
-            git_msg = f"GitHub: {'OK' if ok else 'GAGAL'} - {gmsg}"
+        timed_out = False
+
+        def _watchdog():
+            nonlocal timed_out
+            if proc.poll() is None:
+                timed_out = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        timer = threading.Timer(_WORKER_TIMEOUT_SEC, _watchdog)
+        timer.daemon = True
+        timer.start()
+
+        result_data: dict | None = None
+        git_line = ""
+        last_lines: list[str] = []
+
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("__RESULT__:"):
+                    try:
+                        result_data = json.loads(line.split("__RESULT__:", 1)[1])
+                    except Exception:
+                        pass
+                    continue
+                if line.startswith("GitHub:"):
+                    git_line = line
+                    continue
+                last_lines.append(line)
+                if len(last_lines) > 15:
+                    last_lines.pop(0)
+                if line.startswith("[") or line.startswith("Bot membalas") or line.startswith("Kuota harian"):
+                    log_fn(line)
+        finally:
+            timer.cancel()
+            rc = proc.wait()
+
+        if timed_out:
+            log_fn(f"[TIMEOUT] Worker dibatalkan setelah {_WORKER_TIMEOUT_SEC} detik (Playwright hang/RAM penuh). Silakan coba lagi.")
+            return None
+
+        if rc == 2:
+            if scraper.QR_SCREENSHOT_PATH.exists():
+                bot = _get_bot()
+                target_id = chat_id or _get_admin_chat_id()
+                if bot and target_id:
+                    with scraper.QR_SCREENSHOT_PATH.open("rb") as f:
+                        bot.send_photo(target_id, f, caption="Telegram Web butuh login. Jalankan `python main.py --login` di PC.")
+            return None
+
+        if result_data is None:
+            tail = "\n".join(last_lines[-5:]) if last_lines else f"exit code {rc}"
+            log_fn(f"[ERROR] Ekstraksi terhenti (rc={rc}):\n{tail}")
+            return None
 
         summary = (
-            f"[SELESAI] Tanggal: {result['date']}\n"
-            f"Didapat run ini: {result['fetched_this_run']}\n"
-            f"Kuota hari ini: {result['success_today']}/{result['max_limit']}\n"
-            f"Total cookies di cookies.txt & DB: {result['total_cookies']}\n"
-            f"Status: {result['stopped_reason']}\n"
-            f"{git_msg}"
+            f"[SELESAI] Tanggal: {result_data['date']}\n"
+            f"Didapat run ini: {result_data['fetched_this_run']}\n"
+            f"Kuota hari ini: {result_data['success_today']}/{result_data['max_limit']}\n"
+            f"Total cookies di cookies.txt & DB: {result_data['total_cookies']}\n"
+            f"Status: {result_data['stopped_reason']}"
         )
+        if git_line:
+            summary += f"\n{git_line}"
         log_fn(summary)
-        if result["fetched_this_run"] > 0 and db.COOKIES_TXT_PATH.exists():
-            send_admin_document(db.COOKIES_TXT_PATH, caption=f"cookies.txt ({result['total_cookies']} total)")
-        return result
-    except scraper.LoginRequiredError as err:
-        log_fn(f"[LOGIN REQUIRED] {err}")
-        if scraper.QR_SCREENSHOT_PATH.exists():
-            bot = _get_bot()
-            chat_id = _get_admin_chat_id()
-            if bot and chat_id:
-                with scraper.QR_SCREENSHOT_PATH.open("rb") as f:
-                    bot.send_photo(chat_id, f, caption="Telegram Web butuh login. Jalankan `python main.py --login` di PC.")
-        return None
+
+        if result_data["fetched_this_run"] > 0 and db.COOKIES_TXT_PATH.exists():
+            send_admin_document(db.COOKIES_TXT_PATH, caption=f"cookies.txt ({result_data['total_cookies']} total)")
+        return result_data
     except Exception as exc:
         log_fn(f"[ERROR] Ekstraksi gagal: {exc}")
         return None
     finally:
-        _run_lock.release()
+        _active_job["proc"] = None
+        _active_job["name"] = None
+        _active_job["started_at"] = 0.0
+        if _run_lock.locked():
+            try:
+                _run_lock.release()
+            except RuntimeError:
+                pass
 
 
-def execute_health_check_job(source: str = "manual", notify_cb: Callable[[str], None] | None = None) -> dict | None:
+def execute_health_check_job(
+    source: str = "manual",
+    notify_cb: Callable[[str], None] | None = None,
+    chat_id: int | None = None,
+) -> dict | None:
     if not _run_lock.acquire(blocking=False):
-        msg = "Proses lain sedang berjalan. Tunggu selesai dulu."
-        if notify_cb:
-            notify_cb(msg)
+        _send_busy_message(notify_cb, chat_id=chat_id)
         return None
 
     log_fn = notify_cb or notify_admin
+    _active_job["name"] = source
+    _active_job["started_at"] = time.time()
+    _active_job["proc"] = None
+
     try:
         log_fn(f"[CHECK] Memulai pengecekan cookies di database ({source})...")
         res = netflix_service.check_all_db_cookies()
@@ -193,7 +325,14 @@ def execute_health_check_job(source: str = "manual", notify_cb: Callable[[str], 
         log_fn(f"[ERROR CHECK] {exc}")
         return None
     finally:
-        _run_lock.release()
+        _active_job["proc"] = None
+        _active_job["name"] = None
+        _active_job["started_at"] = 0.0
+        if _run_lock.locked():
+            try:
+                _run_lock.release()
+            except RuntimeError:
+                pass
 
 
 def _send_generated_links(
@@ -241,16 +380,24 @@ def _send_cookie_picker(bot: telebot.TeleBot, chat_id: int) -> None:
         reply_markup=kb,
     )
 
+
 def _format_status_text() -> str:
     stats = db.get_daily_stats()
     check_sched = f"{os.getenv('DAILY_CHECK_TIME', '08:30')} ({os.getenv('TIMEZONE', 'Asia/Jakarta')})"
     run_sched = f"{os.getenv('DAILY_RUN_TIME', '09:00')} ({os.getenv('TIMEZONE', 'Asia/Jakarta')})"
+    active = _active_job.get("name")
+    active_line = (
+        f"Job aktif: {active} ({int(time.time() - _active_job['started_at'])}s)"
+        if active
+        else "Job aktif: tidak ada (idle)"
+    )
     return (
         f"Tanggal: {stats['date']}\n"
         f"Sukses ambil hari ini: {stats['success_count']}/{stats['max_limit']} (sisa {stats['remaining']})\n"
         f"Total attempt hari ini: {stats['attempt_count']}\n"
         f"Status terakhir: {stats['last_status']}\n"
         f"Total cookies aktif di DB: {stats['total_cookies']}\n"
+        f"{active_line}\n"
         f"Jadwal cek harian: {check_sched}\n"
         f"Jadwal ambil harian: {run_sched}"
     )
@@ -270,6 +417,7 @@ def start_telegram_bot_polling() -> None:
                 types.BotCommand("run", "Ambil cookies dari @skystoreautobot (maks 7x)"),
                 types.BotCommand("status", "Lihat kuota harian & total cookies"),
                 types.BotCommand("cookies", "Download file cookies.txt"),
+                types.BotCommand("unlock", "Paksa hentikan job yang macet"),
                 types.BotCommand("qr", "Cek / ambil QR login Telegram Web"),
             ]
         )
@@ -304,6 +452,13 @@ def start_telegram_bot_polling() -> None:
             return
         bot.reply_to(message, _format_status_text(), reply_markup=_build_main_keyboard())
 
+    @bot.message_handler(commands=["unlock"])
+    def cmd_unlock(message):
+        if not _is_authorized(message.chat.id):
+            return
+        msg = force_unlock_active_job()
+        bot.reply_to(message, msg, reply_markup=_build_main_keyboard())
+
     @bot.message_handler(commands=["generate", "gen"])
     def cmd_generate(message):
         if not _is_authorized(message.chat.id):
@@ -313,13 +468,18 @@ def start_telegram_bot_polling() -> None:
             args=(bot, message.chat.id),
             daemon=True,
         ).start()
+
     @bot.message_handler(commands=["check"])
     def cmd_check(message):
         if not _is_authorized(message.chat.id):
             return
         threading.Thread(
             target=execute_health_check_job,
-            kwargs={"source": "telegram /check", "notify_cb": lambda txt: bot.send_message(message.chat.id, txt)},
+            kwargs={
+                "source": "telegram /check",
+                "notify_cb": lambda txt: bot.send_message(message.chat.id, txt),
+                "chat_id": message.chat.id,
+            },
             daemon=True,
         ).start()
 
@@ -330,7 +490,11 @@ def start_telegram_bot_polling() -> None:
         bot.reply_to(message, "Memulai ekstraksi di background...")
         threading.Thread(
             target=execute_extraction_job,
-            kwargs={"source": "telegram /run", "notify_cb": lambda txt: bot.send_message(message.chat.id, txt)},
+            kwargs={
+                "source": "telegram /run",
+                "notify_cb": lambda txt: bot.send_message(message.chat.id, txt),
+                "chat_id": message.chat.id,
+            },
             daemon=True,
         ).start()
 
@@ -399,16 +563,27 @@ def start_telegram_bot_polling() -> None:
             _send_cookie_picker(bot, chat_id)
         elif call.data == "act_menu":
             _send_start_menu(chat_id)
+        elif call.data == "act_unlock":
+            msg = force_unlock_active_job()
+            bot.send_message(chat_id, msg, reply_markup=_build_main_keyboard())
         elif call.data == "act_check":
             threading.Thread(
                 target=execute_health_check_job,
-                kwargs={"source": "telegram button", "notify_cb": lambda txt: bot.send_message(chat_id, txt)},
+                kwargs={
+                    "source": "telegram button",
+                    "notify_cb": lambda txt: bot.send_message(chat_id, txt),
+                    "chat_id": chat_id,
+                },
                 daemon=True,
             ).start()
         elif call.data == "act_run":
             threading.Thread(
                 target=execute_extraction_job,
-                kwargs={"source": "telegram button", "notify_cb": lambda txt: bot.send_message(chat_id, txt)},
+                kwargs={
+                    "source": "telegram button",
+                    "notify_cb": lambda txt: bot.send_message(chat_id, txt),
+                    "chat_id": chat_id,
+                },
                 daemon=True,
             ).start()
         elif call.data == "act_status":
@@ -442,14 +617,22 @@ def start_telegram_bot_polling() -> None:
         elif "cek cookies" in txt:
             threading.Thread(
                 target=execute_health_check_job,
-                kwargs={"source": "telegram reply button", "notify_cb": lambda t: bot.send_message(message.chat.id, t)},
+                kwargs={
+                    "source": "telegram reply button",
+                    "notify_cb": lambda t: bot.send_message(message.chat.id, t),
+                    "chat_id": message.chat.id,
+                },
                 daemon=True,
             ).start()
         elif "ambil cookies" in txt:
             bot.reply_to(message, "Memulai ekstraksi di background...")
             threading.Thread(
                 target=execute_extraction_job,
-                kwargs={"source": "telegram reply button", "notify_cb": lambda t: bot.send_message(message.chat.id, t)},
+                kwargs={
+                    "source": "telegram reply button",
+                    "notify_cb": lambda t: bot.send_message(message.chat.id, t),
+                    "chat_id": message.chat.id,
+                },
                 daemon=True,
             ).start()
         elif "status" in txt:
@@ -463,6 +646,7 @@ def start_telegram_bot_polling() -> None:
                 bot.send_document(message.chat.id, f, caption=f"Total cookies: {count}")
         elif "menu" in txt:
             _send_start_menu(message.chat.id, reply_to_msg=message)
+
     print("[TG BOT] Polling aktif (@gudangseller_bot)...")
     while True:
         try:

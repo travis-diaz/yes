@@ -26,6 +26,12 @@ CHROMIUM_ARGS = [
     "--disable-gpu",
     "--disable-extensions",
     "--no-first-run",
+    "--renderer-process-limit=1",
+    "--disable-background-networking",
+    "--disable-software-rasterizer",
+    "--mute-audio",
+    "--disable-features=TranslateUI",
+    "--js-flags=--max-old-space-size=256",
     "--disable-blink-features=AutomationControlled",
 ]
 BROWSER_USER_AGENT = (
@@ -563,6 +569,11 @@ def run_daily_extraction(
     with sync_playwright() as p:
         with _open_browser_context(p, headless=headless) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            if headless:
+                page.route(
+                    "**/*",
+                    lambda r: r.abort() if r.request.resource_type in ("image", "media", "font") else r.continue_(),
+                )
             _open_telegram_chat(page, target_url, login_mode=not headless)
             for step in range(remaining):
                 current_stats = db.get_daily_stats()

@@ -1,8 +1,8 @@
 import argparse
+import json
 import os
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -119,6 +119,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Netflix Server Handal")
     parser.add_argument("--login", action="store_true", help="Buka browser visible untuk login Telegram Web pertama kali")
     parser.add_argument("--run-now", action="store_true", help="Jalankan pengambilan cookies sekarang (maks 7x/hari)")
+    parser.add_argument("--worker-extract", action="store_true", help="Worker subprocess terisolasi untuk ekstraksi cookies")
     parser.add_argument("--check", action="store_true", help="Cek seluruh cookies di DB dan hapus yang mati")
     parser.add_argument("--generate", action="store_true", help="Generate Link Login 1-Klik dari cookie aktif di DB")
     parser.add_argument("--push", action="store_true", help="Push source code ke GitHub")
@@ -169,6 +170,23 @@ def main() -> None:
         res = tg_bot.execute_extraction_job(source="cli --run-now", notify_cb=print)
         print("Result:", res)
         return
+    if args.worker_extract:
+        try:
+            res = scraper.run_daily_extraction(progress_cb=lambda m: print(m, flush=True))
+            if os.getenv("AUTO_GIT_PUSH", "true").lower() == "true":
+                ok, gmsg = git_sync.push_to_github(
+                    commit_message=f"Sync ({res['date']}): {res['success_today']}/{res['max_limit']}"
+                )
+                print(f"GitHub: {'OK' if ok else 'GAGAL'} - {gmsg}", flush=True)
+            print(f"__RESULT__:{json.dumps(res)}", flush=True)
+        except scraper.LoginRequiredError as err:
+            print(f"[LOGIN REQUIRED] {err}", flush=True)
+            sys.exit(2)
+        except Exception as exc:
+            print(f"[ERROR] Ekstraksi gagal: {exc}", flush=True)
+            sys.exit(1)
+        return
+
 
     start_daemon()
 
