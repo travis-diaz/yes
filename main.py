@@ -68,11 +68,16 @@ def _start_health_server() -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"ok","service":"netflix-cookie-bot"}')
+            payload = {
+                "status": "ok",
+                "service": "netflix-cookie-bot",
+                "version": "mtproto-v2",
+                "engine": "telethon+playwright-fallback",
+            }
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
 
         def log_message(self, format, *args):
             return
-
     server = HTTPServer(("0.0.0.0", port), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"[HEALTH] HTTP server aktif di 0.0.0.0:{port}")

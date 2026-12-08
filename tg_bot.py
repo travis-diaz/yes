@@ -430,6 +430,7 @@ def _format_status_text() -> str:
         else "Job aktif: tidak ada (idle)"
     )
     return (
+        f"Engine: mtproto-v2 (Telethon + Playwright fallback)\n"
         f"Tanggal: {stats['date']}\n"
         f"Sukses ambil hari ini: {stats['success_count']}/{stats['max_limit']} (sisa {stats['remaining']})\n"
         f"Total attempt hari ini: {stats['attempt_count']}\n"

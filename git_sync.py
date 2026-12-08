@@ -81,15 +81,20 @@ def push_to_github(commit_message: str | None = None, include_cookies: bool | No
 
     branch_res = _run_git(["branch", "--show-current"])
     branch = branch_res.stdout.strip() or "master"
-
-    push_args = ["push", "-u", "origin", branch]
+    auth_cfg = []
     if token:
         basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        push_args = ["-c", f"http.extraHeader=Authorization: Basic {basic}", *push_args]
+        auth_cfg = ["-c", f"http.extraHeader=Authorization: Basic {basic}"]
 
+    push_args = [*auth_cfg, "push", "origin", f"HEAD:{branch}"]
     push_res = _run_git(push_args)
     if push_res.returncode != 0:
-        err = (push_res.stderr or push_res.stdout).strip()
-        return False, f"git push failed: {err}"
+        # Remote moved ahead (e.g. Render vs local); rebase cleanly and retry push
+        _run_git([*auth_cfg, "fetch", "origin", branch])
+        _run_git(["rebase", f"origin/{branch}"])
+        push_res = _run_git(push_args)
+        if push_res.returncode != 0:
+            err = (push_res.stderr or push_res.stdout).strip()
+            return False, f"git push failed: {err}"
 
     return True, f"Pushed to {repo_url} ({branch})"
