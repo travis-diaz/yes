@@ -524,7 +524,6 @@ def start_telegram_bot_polling() -> None:
     def cmd_run(message):
         if not _is_authorized(message.chat.id):
             return
-        bot.reply_to(message, "Memulai ekstraksi di background...")
         threading.Thread(
             target=execute_extraction_job,
             kwargs={
@@ -662,7 +661,6 @@ def start_telegram_bot_polling() -> None:
                 daemon=True,
             ).start()
         elif "ambil cookies" in txt:
-            bot.reply_to(message, "Memulai ekstraksi di background...")
             threading.Thread(
                 target=execute_extraction_job,
                 kwargs={

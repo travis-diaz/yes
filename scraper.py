@@ -537,6 +537,234 @@ def _extract_single_cycle(
         raise DailyLimitFromBotError(res_step3[1])
 
     return res_step3[2], res_step3[1]
+
+
+def _build_telethon_session_string() -> str | None:
+    ensure_session_dir()
+    if not STORAGE_STATE_FILE.exists():
+        return None
+    try:
+        from telethon.crypto import AuthKey
+        from telethon.sessions import StringSession
+    except Exception:
+        return None
+
+    try:
+        state = json.loads(STORAGE_STATE_FILE.read_text(encoding="utf-8"))
+        acc = None
+        for orig in state.get("origins") or []:
+            if "telegram.org" not in orig.get("origin", ""):
+                continue
+            for item in orig.get("localStorage") or []:
+                if item.get("name") == "account1":
+                    acc = json.loads(item["value"])
+                    break
+        if not isinstance(acc, dict) or not acc.get("dcId"):
+            return None
+        dc_id = int(acc["dcId"])
+        key_hex = acc.get(f"dc{dc_id}_auth_key")
+        if not key_hex:
+            return None
+        dc_ips = {
+            1: ("149.154.175.53", 443),
+            2: ("149.154.167.51", 443),
+            3: ("149.154.175.100", 443),
+            4: ("149.154.167.91", 443),
+            5: ("91.108.56.130", 443),
+        }
+        ip, port = dc_ips.get(dc_id, ("91.108.56.130", 443))
+        sess = StringSession()
+        sess.set_dc(dc_id, ip, port)
+        sess.auth_key = AuthKey(bytes.fromhex(key_hex))
+        return sess.save()
+    except Exception:
+        return None
+
+
+def _extract_bot_username(target_url: str) -> str:
+    m = re.search(r"@([A-Za-z0-9_]+)", target_url)
+    if m:
+        return m.group(1)
+    return "skystoreautobot"
+
+
+def _try_run_telethon_extraction(
+    target_url: str,
+    remaining: int,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict | None:
+    str_sess = _build_telethon_session_string()
+    if not str_sess:
+        return None
+
+    import asyncio
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    bot_username = _extract_bot_username(target_url)
+
+    async def _run_async() -> dict | None:
+        if progress_cb:
+            progress_cb("[MTPROTO] Menghubungkan ke Telegram...")
+        client = TelegramClient(StringSession(str_sess), 2496, "8da85b0d5bfe62527e5b244c209159c3")
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                return None
+            entity = await client.get_entity(bot_username)
+            if progress_cb:
+                progress_cb(f"[MTPROTO] Terhubung ke @{bot_username}!")
+
+            fetched_this_run = 0
+            errors: list[str] = []
+            stopped_reason = "completed"
+            consecutive_errors = 0
+
+            for step in range(remaining):
+                current_stats = db.get_daily_stats()
+                attempt_num = current_stats["success_count"] + 1
+                if progress_cb:
+                    progress_cb(f"[{attempt_num}/{current_stats['max_limit']}] Mengirim /start ke @{bot_username}...")
+
+                try:
+                    sent = await client.send_message(entity, "/start")
+                    menu_msg = None
+                    for _ in range(40):
+                        await asyncio.sleep(0.6)
+                        msgs = await client.get_messages(entity, limit=5)
+                        for m in msgs:
+                            if not m.out and m.id > sent.id and m.buttons:
+                                if any(re.search(r"garansi\s*netflix", b.text, re.I) for r in m.buttons for b in r):
+                                    menu_msg = m
+                                    break
+                        if menu_msg:
+                            break
+                    if not menu_msg:
+                        raise RuntimeError("Tombol 'Garansi Netflix' tidak muncul setelah /start.")
+
+                    if progress_cb:
+                        progress_cb(f"[{attempt_num}/{current_stats['max_limit']}] Klik Garansi Netflix...")
+                    garansi_btn = next(
+                        b for r in menu_msg.buttons for b in r if re.search(r"garansi\s*netflix", b.text, re.I)
+                    )
+                    cb_res1 = await menu_msg.click(text=garansi_btn.text)
+                    cb_txt1 = getattr(cb_res1, "message", None) or ""
+                    if cb_txt1 and _check_limit_message(cb_txt1):
+                        raise DailyLimitFromBotError(cb_txt1)
+
+                    ganti_msg = None
+                    for _ in range(40):
+                        await asyncio.sleep(0.6)
+                        msgs = await client.get_messages(entity, limit=6)
+                        for m in msgs:
+                            if not m.out and m.id >= menu_msg.id:
+                                if m.buttons and any(
+                                    re.search(r"ganti\s*cookie\s*netflix\s*15|netflix\s*15", b.text, re.I)
+                                    for r in m.buttons
+                                    for b in r
+                                ):
+                                    ganti_msg = m
+                                    break
+                                if m.id > menu_msg.id and _check_limit_message(m.raw_text or ""):
+                                    raise DailyLimitFromBotError(m.raw_text or "")
+                        if ganti_msg:
+                            break
+                    if not ganti_msg:
+                        raise RuntimeError("Tombol 'Ganti Cookie NETFLIX15' tidak muncul.")
+
+                    latest_before_click = (await client.get_messages(entity, limit=1))[0].id
+                    snap_text = ganti_msg.raw_text or ""
+
+                    if progress_cb:
+                        progress_cb(f"[{attempt_num}/{current_stats['max_limit']}] Klik Ganti Cookie NETFLIX15...")
+                    ganti_btn = next(
+                        b
+                        for r in ganti_msg.buttons
+                        for b in r
+                        if re.search(r"ganti\s*cookie\s*netflix\s*15|netflix\s*15", b.text, re.I)
+                    )
+                    cb_res2 = await ganti_msg.click(text=ganti_btn.text)
+                    cb_txt2 = getattr(cb_res2, "message", None) or ""
+                    if cb_txt2 and _check_limit_message(cb_txt2):
+                        raise DailyLimitFromBotError(cb_txt2)
+
+                    found_cookies: list[str] = []
+                    raw_reply = ""
+                    for _ in range(50):
+                        await asyncio.sleep(0.7)
+                        msgs = await client.get_messages(entity, limit=6)
+                        for m in msgs:
+                            if m.out or m.id < ganti_msg.id:
+                                continue
+                            changed = (m.id > latest_before_click) or (m.id == ganti_msg.id and (m.raw_text or "") != snap_text)
+                            if not changed:
+                                continue
+                            txt = m.raw_text or ""
+                            parsed = db.parse_netflix_cookies(txt)
+                            if parsed:
+                                found_cookies = parsed
+                                raw_reply = txt
+                                break
+                            if _check_limit_message(txt):
+                                raise DailyLimitFromBotError(txt)
+                        if found_cookies:
+                            break
+
+                    if not found_cookies:
+                        raise RuntimeError(f"Timeout menunggu balasan cookie NetflixId pada attempt #{attempt_num}.")
+
+                    new_saved = 0
+                    for c in found_cookies:
+                        inserted, _ = db.save_cookie(c, raw_reply, attempt_num)
+                        if inserted:
+                            new_saved += 1
+                    db.record_attempt(f"ok (+{new_saved} new)", success_increment=1)
+                    db.sync_cookies_txt()
+                    fetched_this_run += 1
+                    consecutive_errors = 0
+                    if progress_cb:
+                        progress_cb(
+                            f"[{attempt_num}/{current_stats['max_limit']}] Berhasil ambil {len(found_cookies)} cookie ({new_saved} baru) & simpan ke DB + cookies.txt."
+                        )
+                except DailyLimitFromBotError as lim_err:
+                    lim_txt = str(lim_err)
+                    stopped_reason = f"bot_limit: {lim_txt[:120]}"
+                    db.record_attempt(stopped_reason, success_increment=0)
+                    errors.append(stopped_reason)
+                    if progress_cb:
+                        progress_cb(f"Bot membalas limit tercapai: {lim_txt[:160]}")
+                    break
+                except Exception as exc:
+                    err_txt = str(exc)
+                    db.record_attempt(f"error: {err_txt[:120]}", success_increment=0)
+                    errors.append(err_txt)
+                    consecutive_errors += 1
+                    if progress_cb:
+                        progress_cb(f"Attempt #{attempt_num} gagal: {err_txt}")
+                    if consecutive_errors >= 2:
+                        stopped_reason = f"aborted_after_errors: {err_txt[:120]}"
+                        break
+
+                if step < remaining - 1:
+                    await asyncio.sleep(random.uniform(2.0, 3.5))
+
+            total_in_txt = db.sync_cookies_txt()
+            final_stats = db.get_daily_stats()
+            return {
+                "date": final_stats["date"],
+                "fetched_this_run": fetched_this_run,
+                "success_today": final_stats["success_count"],
+                "max_limit": final_stats["max_limit"],
+                "total_cookies": total_in_txt,
+                "stopped_reason": stopped_reason,
+                "errors": errors,
+            }
+        finally:
+            await client.disconnect()
+
+    return asyncio.run(_run_async())
+
+
 def run_daily_extraction(
     progress_cb: Callable[[str], None] | None = None,
     headless: bool | None = None,
@@ -564,6 +792,10 @@ def run_daily_extraction(
         headless = os.getenv("HEADLESS", "true").lower() == "true"
     target_url = os.getenv("TARGET_URL", DEFAULT_TARGET_URL)
     ensure_session_dir()
+
+    telethon_result = _try_run_telethon_extraction(target_url, remaining, progress_cb=progress_cb)
+    if telethon_result is not None:
+        return telethon_result
 
     fetched_this_run = 0
     errors: list[str] = []
