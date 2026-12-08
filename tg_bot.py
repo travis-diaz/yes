@@ -194,10 +194,13 @@ def execute_extraction_job(
         else:
             log_fn(f"[START] Ekstraksi cookies Netflix dimulai ({source})...")
 
-        def _update_progress(text: str, force: bool = False) -> None:
+        def _update_progress(text: str, single_line: str = "", force: bool = False) -> None:
             nonlocal last_edit_ts
-            print(text, flush=True)
-            if bot and target_id and status_msg_id and notify_cb is not print:
+            if notify_cb is print:
+                print(single_line or text, flush=True)
+                return
+            print(single_line or text, flush=True)
+            if bot and target_id and status_msg_id:
                 now = time.time()
                 if force or (now - last_edit_ts >= 1.8):
                     try:
@@ -207,8 +210,7 @@ def execute_extraction_job(
                     except Exception:
                         pass
                 return
-            log_fn(text)
-
+            log_fn(single_line or text)
         proc = subprocess.Popen(
             [sys.executable, "-u", "main.py", "--worker-extract"],
             stdout=subprocess.PIPE,
@@ -246,8 +248,7 @@ def execute_extraction_job(
                     last_lines.pop(0)
                 if line.startswith("[") or line.startswith("Bot membalas") or line.startswith("Kuota harian"):
                     important_lines.append(line)
-                    _update_progress("\n".join(important_lines[-6:]))
-
+                    _update_progress("\n".join(important_lines[-6:]), single_line=line)
         reader_t = threading.Thread(target=_reader, daemon=True)
         reader_t.start()
 

@@ -540,18 +540,36 @@ def _extract_single_cycle(
 
 
 def _build_telethon_session_string() -> str | None:
-    ensure_session_dir()
-    if not STORAGE_STATE_FILE.exists():
-        return None
     try:
         from telethon.crypto import AuthKey
         from telethon.sessions import StringSession
     except Exception:
         return None
 
+    state = None
+    b64_data = os.getenv("TG_SESSION_B64", "").strip()
+    if b64_data:
+        try:
+            raw = base64.b64decode(b64_data)
+            if raw[:2] != b"PK":
+                try:
+                    json_bytes = zlib.decompress(raw)
+                except zlib.error:
+                    json_bytes = raw
+                state = json.loads(json_bytes.decode("utf-8"))
+        except Exception:
+            state = None
+
+    if state is None:
+        ensure_session_dir()
+        if not STORAGE_STATE_FILE.exists():
+            return None
+        try:
+            state = json.loads(STORAGE_STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
     try:
-        state = json.loads(STORAGE_STATE_FILE.read_text(encoding="utf-8"))
-        acc = None
         for orig in state.get("origins") or []:
             if "telegram.org" not in orig.get("origin", ""):
                 continue
