@@ -17,7 +17,7 @@ import scraper
 
 _run_lock = threading.Lock()
 _active_job: dict = {"name": None, "started_at": 0.0, "proc": None}
-_WORKER_TIMEOUT_SEC = int(os.getenv("WORKER_TIMEOUT_SEC", "360"))
+_WORKER_TIMEOUT_SEC = int(os.getenv("WORKER_TIMEOUT_SEC", "240"))
 
 
 def _get_bot() -> telebot.TeleBot | None:
@@ -180,7 +180,35 @@ def execute_extraction_job(
     _active_job["proc"] = None
 
     try:
-        log_fn(f"[START] Ekstraksi cookies Netflix dimulai ({source})...")
+        bot = _get_bot()
+        target_id = chat_id or _get_admin_chat_id()
+        status_msg_id: int | None = None
+        last_edit_ts = 0.0
+
+        if bot and target_id and notify_cb is not print:
+            try:
+                m = bot.send_message(target_id, f"[START] Ekstraksi cookies Netflix dimulai ({source})...")
+                status_msg_id = m.message_id
+            except Exception:
+                log_fn(f"[START] Ekstraksi cookies Netflix dimulai ({source})...")
+        else:
+            log_fn(f"[START] Ekstraksi cookies Netflix dimulai ({source})...")
+
+        def _update_progress(text: str, force: bool = False) -> None:
+            nonlocal last_edit_ts
+            print(text, flush=True)
+            if bot and target_id and status_msg_id and notify_cb is not print:
+                now = time.time()
+                if force or (now - last_edit_ts >= 1.8):
+                    try:
+                        bot.edit_message_text(text, target_id, status_msg_id)
+                        last_edit_ts = now
+                        return
+                    except Exception:
+                        pass
+                return
+            log_fn(text)
+
         proc = subprocess.Popen(
             [sys.executable, "-u", "main.py", "--worker-extract"],
             stdout=subprocess.PIPE,
@@ -192,26 +220,13 @@ def execute_extraction_job(
         )
         _active_job["proc"] = proc
 
-        timed_out = False
-
-        def _watchdog():
-            nonlocal timed_out
-            if proc.poll() is None:
-                timed_out = True
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-        timer = threading.Timer(_WORKER_TIMEOUT_SEC, _watchdog)
-        timer.daemon = True
-        timer.start()
-
         result_data: dict | None = None
         git_line = ""
         last_lines: list[str] = []
+        important_lines: list[str] = []
 
-        try:
+        def _reader():
+            nonlocal result_data, git_line
             assert proc.stdout is not None
             for raw_line in proc.stdout:
                 line = raw_line.strip()
@@ -230,26 +245,44 @@ def execute_extraction_job(
                 if len(last_lines) > 15:
                     last_lines.pop(0)
                 if line.startswith("[") or line.startswith("Bot membalas") or line.startswith("Kuota harian"):
-                    log_fn(line)
-        finally:
-            timer.cancel()
+                    important_lines.append(line)
+                    _update_progress("\n".join(important_lines[-6:]))
+
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
+
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=_WORKER_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
             rc = proc.wait()
 
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        reader_t.join(timeout=2.0)
+
         if timed_out:
-            log_fn(f"[TIMEOUT] Worker dibatalkan setelah {_WORKER_TIMEOUT_SEC} detik (Playwright hang/RAM penuh). Silakan coba lagi.")
+            tail = "\n".join(last_lines[-5:]) if last_lines else "tidak ada output"
+            log_fn(f"[TIMEOUT] Worker dihentikan setelah {_WORKER_TIMEOUT_SEC}s.\nLog terakhir:\n{tail}")
             return None
 
         if rc == 2:
-            if scraper.QR_SCREENSHOT_PATH.exists():
-                bot = _get_bot()
-                target_id = chat_id or _get_admin_chat_id()
-                if bot and target_id:
-                    with scraper.QR_SCREENSHOT_PATH.open("rb") as f:
-                        bot.send_photo(target_id, f, caption="Telegram Web butuh login. Jalankan `python main.py --login` di PC.")
+            log_fn("[LOGIN REQUIRED] Session Telegram Web belum login/kadaluarsa.")
+            if scraper.QR_SCREENSHOT_PATH.exists() and bot and target_id:
+                with scraper.QR_SCREENSHOT_PATH.open("rb") as f:
+                    bot.send_photo(target_id, f, caption="Telegram Web butuh login. Jalankan `python main.py --login` lalu `python main.py --export-session`.")
             return None
 
         if result_data is None:
-            tail = "\n".join(last_lines[-5:]) if last_lines else f"exit code {rc}"
+            tail = "\n".join(last_lines[-6:]) if last_lines else f"exit code {rc}"
             log_fn(f"[ERROR] Ekstraksi terhenti (rc={rc}):\n{tail}")
             return None
 
@@ -262,7 +295,11 @@ def execute_extraction_job(
         )
         if git_line:
             summary += f"\n{git_line}"
-        log_fn(summary)
+        _update_progress(summary, force=True)
+        if notify_cb is print:
+            pass
+        elif status_msg_id is None:
+            log_fn(summary)
 
         if result_data["fetched_this_run"] > 0 and db.COOKIES_TXT_PATH.exists():
             send_admin_document(db.COOKIES_TXT_PATH, caption=f"cookies.txt ({result_data['total_cookies']} total)")

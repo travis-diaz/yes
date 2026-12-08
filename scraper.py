@@ -26,12 +26,7 @@ CHROMIUM_ARGS = [
     "--disable-gpu",
     "--disable-extensions",
     "--no-first-run",
-    "--renderer-process-limit=1",
-    "--disable-background-networking",
-    "--disable-software-rasterizer",
     "--mute-audio",
-    "--disable-features=TranslateUI",
-    "--js-flags=--max-old-space-size=256",
     "--disable-blink-features=AutomationControlled",
 ]
 BROWSER_USER_AGENT = (
@@ -327,8 +322,17 @@ def _open_browser_context(p, headless: bool):
             ctx.close()
 
 
-def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -> None:
+def _open_telegram_chat(
+    page: Page,
+    target_url: str,
+    login_mode: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+) -> None:
+    if progress_cb:
+        progress_cb("[BROWSER] Membuka halaman Telegram Web K...")
     page.goto(target_url, wait_until="domcontentloaded", timeout=90000)
+    if progress_cb:
+        progress_cb("[BROWSER] Menunggu SPA & session Telegram siap...")
     state = _wait_until(
         lambda: (
             "chat"
@@ -338,7 +342,6 @@ def _open_telegram_chat(page: Page, target_url: str, login_mode: bool = False) -
         timeout=65.0,
         interval=0.8,
     )
-
     if state == "chatlist":
         # Logged in, give SPA a moment or re-navigate to bot hash route
         if not _wait_until(lambda: _is_chat_ready(page), timeout=12.0, interval=0.6):
@@ -566,15 +569,25 @@ def run_daily_extraction(
     errors: list[str] = []
     stopped_reason = "completed"
     consecutive_errors = 0
+    if progress_cb:
+        progress_cb("[BROWSER] Memulai Chromium headless...")
     with sync_playwright() as p:
         with _open_browser_context(p, headless=headless) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             if headless:
-                page.route(
-                    "**/*",
-                    lambda r: r.abort() if r.request.resource_type in ("image", "media", "font") else r.continue_(),
-                )
-            _open_telegram_chat(page, target_url, login_mode=not headless)
+                def _route_block(route):
+                    try:
+                        if route.request.resource_type in ("image", "media", "font"):
+                            route.abort()
+                        else:
+                            route.continue_()
+                    except Exception:
+                        pass
+
+                page.route("**/*", _route_block)
+            _open_telegram_chat(page, target_url, login_mode=not headless, progress_cb=progress_cb)
+            if progress_cb:
+                progress_cb("[BROWSER] Chat @skystoreautobot siap!")
             for step in range(remaining):
                 current_stats = db.get_daily_stats()
                 attempt_num = current_stats["success_count"] + 1
@@ -582,7 +595,7 @@ def run_daily_extraction(
                     progress_cb(f"[{attempt_num}/{current_stats['max_limit']}] Mengambil cookie dari @skystoreautobot...")
 
                 try:
-                    found_cookies, raw_msg = _extract_single_cycle(page, attempt_num, step_cb=print)
+                    found_cookies, raw_msg = _extract_single_cycle(page, attempt_num, step_cb=progress_cb)
                     new_saved = 0
                     for c in found_cookies:
                         inserted, _ = db.save_cookie(c, raw_msg, attempt_num)
